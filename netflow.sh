@@ -6,6 +6,7 @@
 #   netflow                  唤出交互式主面板
 #   netflow <正整数带宽>     直接设定目标带宽并优化 (如: netflow 300 或 netflow 1000)
 #   netflow status           查看当前核心参数、出厂基线对比与系统健康度
+#   netflow check            逐项检查调优是否生效 (适合更新或重启后跑一次)
 #   netflow rollback         还原出厂设置并重置基线快照
 #   netflow uninstall        彻底卸载 NetFlow (还原出厂 + 清理全部文件)
 #   netflow help             显示此帮助指南
@@ -13,7 +14,7 @@
 set -uo pipefail
 umask 022
 
-VERSION="1.8"
+VERSION="1.9"
 FIXED_RTT=220
 FIXED_ROLE="proxy"
 SHAPE_MAX_BW=1000
@@ -123,6 +124,14 @@ strip_zeros(){
   printf '%s' "$v"
 }
 
+# 内核版本 >= 主.次 (如 kernel_ge 6 6)
+kernel_ge(){
+  local v maj min
+  v=$(uname -r); maj=${v%%.*}; v=${v#*.}; min=${v%%[!0-9]*}
+  [ "${maj:-0}" -gt "$1" ] 2>/dev/null && return 0
+  [ "${maj:-0}" -eq "$1" ] 2>/dev/null && [ "${min:-0}" -ge "$2" ] 2>/dev/null
+}
+
 human_bytes(){
   local b="${1:-0}"
   if   [ "$b" -ge 1048576 ] 2>/dev/null; then printf '%d MB' $(( b / 1048576 ))
@@ -163,6 +172,7 @@ usage_help(){
   kv ""                 "${dim}· 输入 < 1000  : 开启 HTB 精准限速 + fq 平滑发包${plain}"
   kv ""                 "${dim}· 输入 >= 1000 : 挂载纯 fq 队列释放多核物理满速${plain}"
   kv "netflow status"   "查看当前核心参数、出厂基线对比与系统健康度"
+  kv "netflow check"    "逐项检查调优是否生效 (内核参数、队列、限速、首包窗口)"
   kv "netflow rollback" "一键还原至出厂默认设置，并重置基线快照"
   kv "netflow uninstall" "彻底卸载 NetFlow (还原出厂 + 清理全部残留文件)"
   kv "netflow help"     "显示本帮助说明 (别名: -h, --help)"
@@ -245,7 +255,7 @@ calc_buf_default(){
   esac
 }
 
-# ── 出厂基线快照 (纯粹聚焦 32 项网络与缓冲参数，不触碰 swappiness) ───────────
+# ── 出厂基线快照 (只记录 netflow 会改的网络与缓冲参数) ─────────────────────
 TUNED_KEYS="
   net.core.default_qdisc
   net.ipv4.tcp_congestion_control
@@ -277,8 +287,6 @@ TUNED_KEYS="
   net.ipv4.tcp_fin_timeout
   net.ipv4.tcp_keepalive_time
   net.ipv4.ip_local_port_range
-  vm.min_free_kbytes
-  fs.file-max
 "
 
 snap_val(){
@@ -310,6 +318,7 @@ take_snapshot(){
       printf '%s = %s\n' "$k" "$(sysctl -n "$k" 2>/dev/null)"
     done
     echo "# route: $(ip -4 route show default 2>/dev/null | head -1)"
+    echo "# route6: $(default_route 6 2>/dev/null)"
     echo "# qdisc: $(tc qdisc show dev "$iface" 2>/dev/null | head -1)"
   } > "$tmp"; then
     rm -f "$tmp"; die "快照写入失败"
@@ -323,44 +332,108 @@ take_snapshot(){
   ok "已建立出厂基线快照: $SNAPSHOT"
 }
 
-# ── 路由首包窗口 (initcwnd) 与持久化 (含原版路径追踪) ───────────────────────
-route_set_initcwnd(){
-  local n="$1" route token skip=0
-  local -a args=() clean=()
-  route=$(ip -4 route show default 2>/dev/null | head -1)
-  [ -n "$route" ] || return 1
-  [ -n "$(route_field dev "$route")" ] || return 1
-  read -r -a args <<< "$route"
-  for token in "${args[@]}"; do
-    if [ "$skip" = 1 ]; then skip=0; continue; fi
-    case "$token" in initcwnd|initrwnd) skip=1 ;; *) clean+=("$token") ;; esac
-  done
-  [ "${#clean[@]}" -gt 1 ] || return 1
-  ip -4 route replace "${clean[@]}" initcwnd "$n" initrwnd "$n" 2>/dev/null
+# ── 路由首包窗口 (initcwnd) 与持久化 ────────────────────────────────────────
+# IPv4、IPv6 用同一个值：有哪条默认路由就设哪条。
+# 由商家路由通告 (RA) 自动下发的 IPv6 默认路由不改：内核按 RA 刷新它，
+# 手动替换后可能出现重复路由或刷新失败，影响 IPv6 连通性。
+
+is_ra_route(){ case " $1 " in *" proto ra "*) return 0 ;; *) return 1 ;; esac; }
+
+# 指定地址族里第一条带 dev 的默认路由 (可限定网卡)
+default_route(){
+  local fam="$1" want="${2:-}" line d
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    d=$(route_field dev "$line")
+    [ -n "$d" ] || continue
+    [ -z "$want" ] || [ "$d" = "$want" ] || continue
+    printf '%s\n' "$line"
+    return 0
+  done <<< "$(ip -"$fam" route show default 2>/dev/null)"
+  return 1
 }
 
+# 路由里的 initcwnd 值 (没有则为空)
+route_cwnd(){ awk '{for(i=1;i<NF;i++) if($i=="initcwnd"){print $(i+1); exit}}' <<< "${1:-}"; }
+
+# 去掉 initcwnd/initrwnd/expires 和只用于显示的字段，每行一个参数，可直接回放给 ip route replace
+route_clean_tokens(){
+  local t skip=0
+  local -a args=()
+  read -r -a args <<< "$1"
+  for t in "${args[@]}"; do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    case "$t" in
+      initcwnd|initrwnd|expires) skip=1 ;;
+      linkdown|dead|offload|trap|rt_offload|rt_trap|rt_offload_failed) ;;
+      *) printf '%s\n' "$t" ;;
+    esac
+  done
+}
+
+# 路由里的 initcwnd/initrwnd 及其值，每行一个 (用于按快照还原)
+route_window_tokens(){
+  awk '{for(i=1;i<NF;i++) if($i=="initcwnd"||$i=="initrwnd"){print $i; print $(i+1); i++}}' <<< "${1:-}"
+}
+
+# 首包窗口的显示文字
+cwnd_desc(){
+  local r c
+  r=$(default_route "$1") || { echo "无"; return 0; }
+  if [ "$1" = 6 ] && is_ra_route "$r"; then echo "10 (RA, 不修改)"; return 0; fi
+  c=$(route_cwnd "$r")
+  echo "${c:-10 (默认)}"
+}
+
+fam_label(){
+  case "$1" in
+    "4")   echo "IPv4" ;;
+    "6")   echo "IPv6" ;;
+    "4 6") echo "IPv4 + IPv6" ;;
+    *)     echo "$1" ;;
+  esac
+}
+
+INITCWND_SET=""     # 实际设上的地址族, 如 "4 6"
+INITCWND_DEV4=""
+INITCWND_DEV6=""
+INITCWND_V6_RA=0
+route_set_initcwnd(){
+  local n="$1" fam route
+  local -a clean=()
+  INITCWND_SET=""; INITCWND_DEV4=""; INITCWND_DEV6=""; INITCWND_V6_RA=0
+  for fam in 4 6; do
+    route=$(default_route "$fam") || continue
+    if [ "$fam" = 6 ] && is_ra_route "$route"; then INITCWND_V6_RA=1; continue; fi
+    mapfile -t clean < <(route_clean_tokens "$route")
+    [ "${#clean[@]}" -gt 1 ] || continue
+    if ip -"$fam" route replace "${clean[@]}" initcwnd "$n" initrwnd "$n" 2>/dev/null; then
+      INITCWND_SET="${INITCWND_SET:+$INITCWND_SET }$fam"
+      if [ "$fam" = 4 ]; then INITCWND_DEV4=$(route_field dev "$route"); else INITCWND_DEV6=$(route_field dev "$route"); fi
+    fi
+  done
+  [ -n "$INITCWND_SET" ]
+}
+
+# 把某地址族默认路由的首包窗口改回指定值 (不带参数 = 去掉, 回到内核默认 10)
 route_restore_windows(){
-  local iface="$1"; shift
+  local fam="$1" iface="$2"; shift 2
   local -a want=("$@")
-  local line t skip rc=0 touched=0 now
-  local -a args clean
+  local line rc=0 touched=0 now
+  local -a clean=()
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     if [ -n "$iface" ]; then
       case " $line " in *" dev $iface "*) ;; *) continue ;; esac
     fi
-    args=(); clean=(); skip=0
-    read -r -a args <<< "$line"
-    for t in "${args[@]}"; do
-      if [ "$skip" = 1 ]; then skip=0; continue; fi
-      case "$t" in initcwnd|initrwnd) skip=1 ;; *) clean+=("$t") ;; esac
-    done
+    is_ra_route "$line" && continue
+    mapfile -t clean < <(route_clean_tokens "$line")
     [ "${#clean[@]}" -gt 1 ] || continue
     touched=1
-    ip -4 route replace "${clean[@]}" "${want[@]+"${want[@]}"}" 2>/dev/null || rc=1
-  done <<< "$(ip -4 route show default 2>/dev/null)"
+    ip -"$fam" route replace "${clean[@]}" "${want[@]+"${want[@]}"}" 2>/dev/null || rc=1
+  done <<< "$(ip -"$fam" route show default 2>/dev/null)"
   [ "$touched" = 1 ] || return 1
-  now=$(ip -4 route show default 2>/dev/null)
+  now=$(ip -"$fam" route show default 2>/dev/null)
   if [ -n "$iface" ]; then
     now=$(printf '%s\n' "$now" | awk -v d="$iface" '{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==d){print; next}}')
   fi
@@ -370,6 +443,17 @@ route_restore_windows(){
     case "$now" in *"${want[*]}"*) ;; *) rc=1 ;; esac
   fi
   return "$rc"
+}
+
+# IPv6 默认路由上如果有 netflow 设的窗口，按给定值还原 (没有 IPv6 或没改过则什么都不做)
+route6_restore_if_needed(){
+  local r6; r6=$(default_route 6) || return 0
+  is_ra_route "$r6" && return 0
+  case " $r6 " in
+    *" initcwnd "*|*" initrwnd "*) ;;
+    *) [ $# -gt 0 ] || return 0 ;;
+  esac
+  route_restore_windows 6 "$(route_field dev "$r6")" "$@"
 }
 
 networkd_manages(){
@@ -400,20 +484,38 @@ EOF
   INITCWND_DROPIN_PATH="$dir/$INITCWND_DROPIN_NAME"
 }
 
-write_dispatcher_hook(){
-  local iface="$1" val="${2:-32}" tmp
-  [ -d "$(dirname "$ROUTE_HOOK")" ] || return 1
-  tmp=$(mktemp "${ROUTE_HOOK}.XXXXXX" 2>/dev/null) || return 1
+# 开机/网络重连后恢复首包窗口的脚本 (unit 和 networkd-dispatcher 钩子共用)
+write_initcwnd_script(){
+  local val="$1" fam dev
+  mkdir -p "$(dirname "$INITCWND_SCRIPT")" 2>/dev/null || return 1
   {
     printf '#!/bin/sh\n'
-    printf 'R=$(ip -4 route show default 2>/dev/null | awk -v d=%s \x27{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==d){print; exit}}\x27)\n' "$(printf '%q' "$iface")"
-    printf '[ -n "$R" ] || exit 0\n'
+    printf '# NetFlow: 恢复默认路由的 initcwnd/initrwnd (RA 下发的 IPv6 路由不改)\n'
     cat <<'IH'
-C=$(printf '%s' "$R" | awk '{o="";for(i=1;i<=NF;i++){if($i=="initcwnd"||$i=="initrwnd"){i++;continue};o=o" "$i};print o}')
+apply(){
+  R=$(ip -"$1" route show default 2>/dev/null | awk -v d="$2" '{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==d){print; exit}}')
+  [ -n "$R" ] || return 0
+  case " $R " in *" proto ra "*) return 0 ;; esac
+  C=$(printf '%s' "$R" | awk '{o="";for(i=1;i<=NF;i++){t=$i;if(t=="initcwnd"||t=="initrwnd"||t=="expires"){i++;continue};if(t~/^(linkdown|dead|offload|trap|rt_offload|rt_trap|rt_offload_failed)$/)continue;o=o" "t};print o}')
+  # shellcheck disable=SC2086
+  [ -n "$C" ] && ip -"$1" route replace $C initcwnd "$3" initrwnd "$3" 2>/dev/null
+  return 0
+}
 IH
-    printf '[ -n "$C" ] && ip -4 route replace $C initcwnd %s initrwnd %s 2>/dev/null\n' "$val" "$val"
+    for fam in $INITCWND_SET; do
+      if [ "$fam" = 4 ]; then dev="$INITCWND_DEV4"; else dev="$INITCWND_DEV6"; fi
+      printf 'apply %s %s %s\n' "$fam" "$(printf '%q' "$dev")" "$val"
+    done
     printf 'exit 0\n'
-  } > "$tmp" || { rm -f "$tmp"; return 1; }
+  } > "$INITCWND_SCRIPT" || return 1
+  chmod 755 "$INITCWND_SCRIPT"
+}
+
+write_dispatcher_hook(){
+  local tmp
+  [ -d "$(dirname "$ROUTE_HOOK")" ] || return 1
+  tmp=$(mktemp "${ROUTE_HOOK}.XXXXXX" 2>/dev/null) || return 1
+  printf '#!/bin/sh\nexec %s\n' "$INITCWND_SCRIPT" > "$tmp" || { rm -f "$tmp"; return 1; }
   chmod 755 "$tmp" && mv -- "$tmp" "$ROUTE_HOOK" || { rm -f "$tmp"; return 1; }
 }
 
@@ -424,24 +526,11 @@ dispatcher_running(){
 }
 
 write_initcwnd_unit(){
-  local iface="$1" val="${2:-32}"
   command -v systemctl >/dev/null 2>&1 || return 1
   [ -d "$(dirname "$INITCWND_UNIT")" ] || return 1
-  mkdir -p "$(dirname "$INITCWND_SCRIPT")" 2>/dev/null || return 1
-  {
-    printf '#!/bin/sh\n'
-    printf 'R=$(ip -4 route show default 2>/dev/null | awk -v d=%s \x27{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==d){print; exit}}\x27)\n' "$(printf '%q' "$iface")"
-    printf '[ -n "$R" ] || exit 0\n'
-    cat <<'IH'
-C=$(printf '%s' "$R" | awk '{o="";for(i=1;i<=NF;i++){if($i=="initcwnd"||$i=="initrwnd"){i++;continue};o=o" "$i};print o}')
-IH
-    printf '[ -n "$C" ] && ip -4 route replace $C initcwnd %s initrwnd %s 2>/dev/null\n' "$val" "$val"
-    printf 'exit 0\n'
-  } > "$INITCWND_SCRIPT" || return 1
-  chmod 755 "$INITCWND_SCRIPT" || return 1
-  cat > "$INITCWND_UNIT" <<EOF || return 1
+  cat > "$INITCWND_UNIT" <<EOF2 || return 1
 [Unit]
-Description=NetFlow initcwnd/initrwnd on default route
+Description=NetFlow initcwnd/initrwnd on default routes
 After=network-online.target
 Wants=network-online.target
 [Service]
@@ -450,7 +539,7 @@ RemainAfterExit=yes
 ExecStart=$INITCWND_SCRIPT
 [Install]
 WantedBy=multi-user.target
-EOF
+EOF2
   systemctl daemon-reload >/dev/null 2>&1 || true
   systemctl enable --now netflow-initcwnd.service >/dev/null 2>&1 &&
     systemctl is-enabled -q netflow-initcwnd.service 2>/dev/null
@@ -468,29 +557,39 @@ remove_initcwnd_persistence(){
   done
 }
 
+# 按 route_set_initcwnd 实际设上的地址族做持久化
 INITCWND_VIA=""
 persist_initcwnd(){
-  local iface="$1" val="${2:-32}"
+  local val="${1:-32}" need_script=1 dev
+  local -a via=()
   INITCWND_VIA=""
   remove_initcwnd_persistence
+  [ -n "$INITCWND_SET" ] || return 1
   mkdir -p "$STATE_DIR" && : > "$INITCWND_MARKER"
   printf 'initcwnd %s initrwnd %s\n' "$val" "$val" > "$INITCWND_VALS"
-  if networkd_manages "$iface"; then
-    if write_networkd_dropin "$iface" "$val" "$val"; then
-      INITCWND_VIA="systemd-networkd 配置 ($INITCWND_DROPIN_PATH)"
-      return 0
-    fi
-    if write_dispatcher_hook "$iface" "$val" && dispatcher_running; then
-      INITCWND_VIA="networkd-dispatcher 钩子"
-      return 0
-    fi
-    rm -f "$ROUTE_HOOK"
+  # systemd-networkd 用 DHCP 管 IPv4 时，交给它自己的配置 (续租时也不会丢)
+  if has_word "$INITCWND_SET" 4 && networkd_manages "$INITCWND_DEV4" &&
+     write_networkd_dropin "$INITCWND_DEV4" "$val" "$val"; then
+    via+=("systemd-networkd 配置 ($INITCWND_DROPIN_PATH)")
+    has_word "$INITCWND_SET" 6 || need_script=0
   fi
-  if write_initcwnd_unit "$iface" "$val"; then
-    INITCWND_VIA="netflow-initcwnd.service (开机自启单元)"
-    return 0
+  if [ "$need_script" = 1 ]; then
+    write_initcwnd_script "$val" || return 1
+    dev="${INITCWND_DEV4:-$INITCWND_DEV6}"
+    if networkd_manages "$dev" && write_dispatcher_hook && dispatcher_running; then
+      via+=("networkd-dispatcher 钩子")
+    else
+      rm -f "$ROUTE_HOOK"
+      if write_initcwnd_unit; then
+        via+=("netflow-initcwnd.service (开机自启单元)")
+      else
+        INITCWND_VIA="${via[*]}"
+        return 1
+      fi
+    fi
   fi
-  return 1
+  INITCWND_VIA=$(printf '%s · ' "${via[@]}"); INITCWND_VIA=${INITCWND_VIA% · }
+  return 0
 }
 
 # ── TC 队列管理与多队列 (mq) 保护 ───────────────────────────────────────────
@@ -614,7 +713,7 @@ EOF
 # ── 功能 2: 查看状态与出厂基线对比 ──────────────────────────────────────────
 show_status(){
   local iface ram; iface=$(detect_iface); ram=$(detect_ram_mb)
-  local cc def_q act_q shaper rmem_max rmem_def tmem backlog cwnd svc_state
+  local cc def_q act_q shaper rmem_max rmem_def tmem backlog svc_state
   cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
   def_q=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "?")
   act_q=$(qdisc_root_kind "$iface"); [ -n "$act_q" ] || act_q="none"
@@ -623,7 +722,6 @@ show_status(){
   rmem_def=$(sysctl -n net.core.rmem_default 2>/dev/null || echo 0)
   tmem=$(sysctl -n net.ipv4.tcp_mem 2>/dev/null | awk '{printf "%.0fM / %.0fM / %.0fM", $1*4/1024,$2*4/1024,$3*4/1024}')
   backlog=$(sysctl -n net.core.netdev_max_backlog 2>/dev/null || echo "?")
-  cwnd=$(ip -4 route show default 2>/dev/null | grep -oE 'initcwnd [0-9]+' | awk '{print $2}')
   svc_state=$(systemctl is-enabled netflow-qdisc.service 2>/dev/null || echo "未安装")
 
   local orig_cc="" orig_rmem="" orig_tmem="" orig_backlog=""
@@ -664,7 +762,7 @@ show_status(){
   kv "最大缓冲区"    "$(human_bytes "$rmem_max")  ${dim}(默认 $(human_bytes "$rmem_def")${buf_note}${orig_rmem:+ · 出厂: ${orig_rmem}})${plain}"
   kv "全局 TCP 内存" "${tmem}  ${dim}(RAM 1/16, 1/8, 1/4${orig_tmem:+ · 出厂: ${orig_tmem}})${plain}"
   kv "网卡队列上限"  "${backlog}${orig_backlog:+  ${dim}(出厂: ${orig_backlog})${plain}}"
-  kv "首包窗口"      "${cwnd:-10 (系统默认)}"
+  kv "首包窗口"      "IPv4 $(cwnd_desc 4) · IPv6 $(cwnd_desc 6)"
   kv "出厂快照"      "$([ -f "$SNAPSHOT" ] && echo "${green}已锁定${plain} ${dim}($SNAPSHOT)${plain}" || echo "${yellow}尚未生成 (首次调优时自动建立)${plain}")"
 
   echo
@@ -682,6 +780,109 @@ show_status(){
   kv "虚拟内存 Swap" "$(free -m | awk '/Swap:/{if($2==0) print "未开启"; else printf "已用 %s MB / 共 %s MB", $3, $2}')"
   kv "近 1 小时 OOM" "${oom_cnt:-0} 次"
   rule
+}
+
+# ── 功能 4: 生效检查 (netflow check) ────────────────────────────────────────
+# 逐项对比"应该是什么"和"实际是什么"。全部正常返回 0，有问题返回 1，便于自动化调用。
+CHECK_BAD=0
+chk(){
+  if [ "$1" = ok ]; then
+    kv "$2" "${green}✓${plain} $3"
+  else
+    kv "$2" "${yellow}!${plain} $3"
+    CHECK_BAD=$(( CHECK_BAD + 1 ))
+  fi
+}
+
+run_check(){
+  local iface target line k want have n_all=0 n_ok=0
+  local -a miss=()
+  CHECK_BAD=0
+  iface=$(detect_iface)
+
+  echo
+  printf "  %s生效检查%s  %s%s · %s%s\n" "$bold" "$plain" "$dim" "$(uname -r)" "${iface:-?}" "$plain"
+  rule
+  if [ ! -f "$SYSCTL_FILE" ]; then
+    warn "还没有调优 (找不到 $SYSCTL_FILE)，先运行: netflow <带宽>"
+    rule
+    return 1
+  fi
+  target=$(sed -n 's/^# Target=\([0-9]*\)Mbps.*/\1/p' "$SYSCTL_FILE" 2>/dev/null)
+
+  # 1. 配置文件里的每一项和内核实际值逐项比对
+  while IFS= read -r line; do
+    case "$line" in \#*|'') continue ;; *=*) ;; *) continue ;; esac
+    k=$(printf '%s' "${line%%=*}" | tr -d ' \t')
+    want=$(printf '%s' "${line#*=}" | xargs)
+    have=$(sysctl -n "$k" 2>/dev/null | xargs)
+    n_all=$(( n_all + 1 ))
+    if [ "$want" = "$have" ]; then n_ok=$(( n_ok + 1 )); else miss+=("$k: 应为 ${want}，实际 ${have:-读不到}"); fi
+  done < "$SYSCTL_FILE"
+  if [ "${#miss[@]}" = 0 ]; then
+    chk ok "内核参数" "${n_ok}/${n_all} 项与配置一致"
+  else
+    chk bad "内核参数" "${n_ok}/${n_all} 项一致，以下不一致:"
+    for line in "${miss[@]}"; do printf "    %s· %s%s\n" "$dim" "$line" "$plain"; done
+  fi
+  have=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+  if [ "$have" = bbr ]; then chk ok "拥塞控制" "bbr (原版)"; else chk bad "拥塞控制" "${have:-?} (不是 bbr)"; fi
+
+  # 2. 网卡队列与限速
+  if [ -z "$iface" ]; then
+    chk bad "网卡队列" "找不到默认路由网卡"
+  elif [ -n "$target" ] && [ "$target" -lt "$SHAPE_MAX_BW" ] 2>/dev/null; then
+    local rate svc
+    rate=$(tc_rate_mbit "$(tc class show dev "$iface" 2>/dev/null)") || rate=""
+    svc=$(systemctl is-enabled netflow-qdisc.service 2>/dev/null || echo "未安装")
+    if [ -n "$rate" ] && awk -v a="$rate" -v r="$target" 'BEGIN{exit !(a > r*0.99 && a < r*1.01)}'; then
+      chk ok "端口限速" "HTB ${rate} Mbps + fq (按 ${target} Mbps 调优)"
+    else
+      chk bad "端口限速" "应为 ${target} Mbps，实际 ${rate:-未限速}"
+    fi
+    if [ "$svc" = enabled ]; then chk ok "限速开机恢复" "netflow-qdisc.service 已启用"
+    else chk bad "限速开机恢复" "netflow-qdisc.service ${svc}，重启后限速会丢"; fi
+  else
+    if qdisc_is_fq "$iface"; then
+      chk ok "端口限速" "不限速，fq 队列 (按 ${target:-?} Mbps 调优)"
+    else
+      chk bad "网卡队列" "应为 fq，实际 $(qdisc_root_kind "$iface")"
+    fi
+  fi
+
+  # 3. 首包窗口：带宽 >100 时应为 32，否则保持默认
+  local fam r cw expect label
+  for fam in 4 6; do
+    label="首包窗口 IPv${fam}"
+    r=$(default_route "$fam") || { kv "$label" "${dim}没有 IPv${fam} 默认路由${plain}"; continue; }
+    if [ "$fam" = 6 ] && is_ra_route "$r"; then
+      kv "$label" "${dim}RA 自动下发的路由，按设计不修改 (默认 10)${plain}"
+      continue
+    fi
+    cw=$(route_cwnd "$r")
+    if [ -n "$target" ] && [ "$target" -gt 100 ] 2>/dev/null; then expect=32; else expect=""; fi
+    if [ "${cw:-}" = "$expect" ]; then
+      chk ok "$label" "${cw:-10 (默认)}"
+    else
+      chk bad "$label" "应为 ${expect:-10 (默认)}，实际 ${cw:-10 (默认)}"
+    fi
+  done
+  if [ -n "$target" ] && [ "$target" -gt 100 ] 2>/dev/null; then
+    local keep=""
+    if systemctl is-enabled -q netflow-initcwnd.service 2>/dev/null; then keep="netflow-initcwnd.service"
+    elif [ -x "$ROUTE_HOOK" ]; then keep="networkd-dispatcher 钩子"
+    elif compgen -G "$NETWORKD_DIR/*.network.d/$INITCWND_DROPIN_NAME" >/dev/null; then keep="systemd-networkd 配置"
+    fi
+    if [ -n "$keep" ]; then chk ok "窗口开机恢复" "$keep"; else chk bad "窗口开机恢复" "没有，重启后首包窗口会恢复默认"; fi
+  fi
+
+  rule
+  if [ "$CHECK_BAD" = 0 ]; then
+    ok "全部生效"
+    return 0
+  fi
+  warn "${CHECK_BAD} 项没有生效。重新运行 netflow ${target:-<带宽>} 一般就能修复"
+  return 1
 }
 
 # ── 功能 1: 设定带宽与优化 (完整保留原版 tcpfit 核心诊断打印) ───────────────
@@ -724,6 +925,10 @@ apply_tuning(){
     fi
   fi
 
+  # 内核 6.6 起 tcp_adv_win_scale 已不再生效 (改为按实际开销计算)，不再写入
+  local adv_line="net.ipv4.tcp_adv_win_scale = 1"
+  kernel_ge 6 6 && adv_line="# net.ipv4.tcp_adv_win_scale: 内核 6.6+ 已不再使用，跳过"
+
   local _sc_tmp
   _sc_tmp=$(mktemp "${SYSCTL_FILE}.XXXXXX" 2>/dev/null) || die "无法创建临时配置文件"
   if ! cat > "$_sc_tmp" <<EOF
@@ -743,7 +948,7 @@ net.ipv4.tcp_mem = $tcp_mem
 
 net.ipv4.tcp_window_scaling = 1
 net.ipv4.tcp_moderate_rcvbuf = 1
-net.ipv4.tcp_adv_win_scale = 1
+$adv_line
 
 net.core.netdev_max_backlog = 16384
 net.core.netdev_budget = 600
@@ -764,9 +969,6 @@ net.ipv4.tcp_tw_reuse = 1
 net.ipv4.tcp_fin_timeout = 15
 net.ipv4.tcp_keepalive_time = 600
 net.ipv4.ip_local_port_range = 1024 65535
-
-vm.min_free_kbytes = 32768
-fs.file-max = 1000000
 # netflow-end
 EOF
   then
@@ -801,25 +1003,36 @@ EOF
     die "配置文件 $SYSCTL_FILE 校验不完整，调优中止"
   fi
 
+  # v1.8 曾写入 vm.min_free_kbytes / fs.file-max，v1.9 起不再管理：按出厂快照改回
+  local _lk _lv
+  for _lk in vm.min_free_kbytes fs.file-max; do
+    _lv=$(snap_val "$_lk" 2>/dev/null) || continue
+    [ -n "$_lv" ] || continue
+    [ "$(sysctl -n "$_lk" 2>/dev/null)" = "$_lv" ] || sysctl -qw "$_lk=$_lv" 2>/dev/null || true
+  done
+
   if [ "$_bad" -gt 0 ]; then
     ok "内核参数已应用: $SYSCTL_FILE (${_bad} 项被本内核拒绝已注释，不影响其余调优)"
   else
     ok "内核参数已全部应用: $SYSCTL_FILE"
   fi
 
-  # 原版首包窗口 (initcwnd) 诊断与持久化路径反馈
-  local _wif; _wif=$(route_field dev); [ -n "$_wif" ] || _wif="$iface"
+  # 首包窗口 (initcwnd)：IPv4、IPv6 有哪条默认路由就设哪条，同一个值
   if [ "$input_bw" -gt 100 ]; then
     if route_set_initcwnd 32; then
-      ok "已开启首包加速窗口 (initcwnd / initrwnd = 32)"
-      if persist_initcwnd "$_wif" 32; then
+      ok "已开启首包加速窗口 (initcwnd / initrwnd = 32 · $(fam_label "$INITCWND_SET"))"
+      [ "$INITCWND_V6_RA" = 1 ] && info "IPv6 默认路由由商家路由通告 (RA) 自动下发，为免影响 IPv6 连通性不做修改"
+      if persist_initcwnd 32; then
         info "initcwnd 开机持久化: ${INITCWND_VIA}"
       else
         warn "initcwnd 仅在本次生效，重启后会丢失 —— 本机没有可用的持久化入口"
         printf "    %s注意: sysctl (BBR/缓冲区) 和端口限速是持久的，仅路由首包窗口这一项重启后恢复默认。%s\n" "$dim" "$plain"
       fi
     else
-      if [ -z "$(ip -4 route show default 2>/dev/null)" ]; then
+      remove_initcwnd_persistence
+      if [ "$INITCWND_V6_RA" = 1 ] && ! default_route 4 >/dev/null; then
+        info "initcwnd 保持默认: 本机只有 RA 自动下发的 IPv6 默认路由，为免影响 IPv6 连通性不做修改"
+      elif ! default_route 4 >/dev/null && ! default_route 6 >/dev/null; then
         warn "initcwnd 未设置: 主路由表里没有默认路由 (可能使用了策略路由或双 /1 路由)"
       else
         warn "initcwnd 未生效: 当前虚拟化架构不支持修改路由窗口"
@@ -827,10 +1040,10 @@ EOF
     fi
   else
     remove_initcwnd_persistence
-    route_restore_windows "$_wif" 2>/dev/null || true
-    info "小带宽保护 (<=100 Mbps): 保持内核默认首包窗口 (10)，防止首轮突发打穿小水管令牌桶"
+    route_restore_windows 4 "$(route_field dev "$(default_route 4)")" 2>/dev/null || true
+    route6_restore_if_needed 2>/dev/null || true
+    info "小带宽保护 (<=100 Mbps): 保持内核默认首包窗口 (10)，防止首轮突发打穿小水管"
   fi
-
   # 方案 B 智能分流：>= 1000 Mbps 自动切换纯 fq 释放多队列极限；< 1000 Mbps 启用 HTB 精准限速
   if [ "$input_bw" -ge "$SHAPE_MAX_BW" ]; then
     systemctl disable --now netflow-qdisc.service >/dev/null 2>&1 || true
@@ -873,8 +1086,8 @@ rollback_origin(){
   systemctl daemon-reload >/dev/null 2>&1 || true
 
   if [ -f "$SNAPSHOT" ]; then
-    local k v route snap_if snap_t snap_skip=0
-    local -a snap_args=() snap_win=()
+    local k v route route6
+    local -a snap_win=()
     while IFS='=' read -r k v; do
       k=$(echo "$k" | xargs); v=$(echo "$v" | xargs)
       [ -n "$k" ] && [ -n "$v" ] || continue
@@ -886,16 +1099,19 @@ rollback_origin(){
 
     route=$(awk '/^# route: /{sub(/^# route: /, ""); print; exit}' "$SNAPSHOT")
     if [ -n "$route" ]; then
-      snap_if=$(route_field dev "$route")
-      read -r -a snap_args <<< "$route"
-      for snap_t in "${snap_args[@]}"; do
-        if [ "$snap_skip" = 1 ]; then snap_win+=("$snap_t"); snap_skip=0; continue; fi
-        case "$snap_t" in initcwnd|initrwnd) snap_win+=("$snap_t"); snap_skip=1 ;; esac
-      done
-      if ! route_restore_windows "$snap_if" "${snap_win[@]+"${snap_win[@]}"}" 2>/dev/null; then
-        warn "默认路由窗口未完全还原"
+      mapfile -t snap_win < <(route_window_tokens "$route")
+      if ! route_restore_windows 4 "$(route_field dev "$route")" "${snap_win[@]+"${snap_win[@]}"}" 2>/dev/null; then
+        warn "IPv4 默认路由窗口未完全还原"
         failed=1
       fi
+    fi
+    # IPv6: v1.9 之前的快照没有这一行，按内核默认 (去掉窗口) 还原
+    route6=$(awk '/^# route6: /{sub(/^# route6: /, ""); print; exit}' "$SNAPSHOT")
+    snap_win=()
+    [ -n "$route6" ] && mapfile -t snap_win < <(route_window_tokens "$route6")
+    if ! route6_restore_if_needed "${snap_win[@]+"${snap_win[@]}"}" 2>/dev/null; then
+      warn "IPv6 默认路由窗口未完全还原"
+      failed=1
     fi
     if [ "$failed" = 0 ]; then
       rm -f "$SNAPSHOT" 2>/dev/null || true
@@ -905,7 +1121,8 @@ rollback_origin(){
     fi
   else
     sysctl --system >/dev/null 2>&1 || true
-    route_restore_windows "$iface" 2>/dev/null || true
+    route_restore_windows 4 "$iface" 2>/dev/null || true
+    route6_restore_if_needed 2>/dev/null || true
     warn "未找到出厂快照, 已移除调优文件并重载系统默认值"
   fi
 
@@ -961,10 +1178,7 @@ show_panel(){
   printf "    1. 设定带宽与优化\n"
   printf "    2. 查看状态与基线对比\n"
   printf "    3. 还原出厂设置\n"
-  echo
-  printf "  ${bold}系统工具${plain}\n"
-  printf "    4. 配置内存压缩 (ZRAM)                        ${dim}待添加${plain}\n"
-  printf "    5. 系统清理与维护                             ${dim}待添加${plain}\n"
+  printf "    4. 检查是否生效\n"
   echo
   printf "    0. 退出                              ${dim}命令行: netflow help${plain}\n"
   echo
@@ -981,7 +1195,7 @@ menu_loop(){
   while true; do
     show_panel
     local choice=""
-    choice=$(prompt_input "  请选择 [0-5]: ") || exit 0
+    choice=$(prompt_input "  请选择 [0-4]: ") || exit 0
     case "$choice" in
       1)
         echo
@@ -1015,9 +1229,8 @@ menu_loop(){
           pause_return
         fi
         ;;
-      4|5)
-        echo
-        info "该模块预留中，后续可随时在 GitHub 仓库内扩展。"
+      4)
+        run_check || true
         pause_return
         ;;
       0|"")
@@ -1031,7 +1244,7 @@ menu_loop(){
   done
 }
 
-# 支持本地二次快速调参: netflow 300 | netflow status | netflow rollback | netflow uninstall | netflow help
+# 支持本地二次快速调参: netflow 300 | netflow status | netflow check | netflow rollback | netflow uninstall | netflow help
 if [ $# -gt 0 ]; then
   case "$1" in
     -h|--help|help)
@@ -1043,6 +1256,7 @@ if [ $# -gt 0 ]; then
   take_lock
   case "$1" in
     status|st)        self_install; show_status ;;
+    check|ck)         self_install; run_check; exit $? ;;
     rollback|reset)   self_install; rollback_origin ;;
     uninstall|remove) uninstall_self ;;
     *)
