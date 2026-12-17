@@ -66,3 +66,30 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/vkit/main/netfl
 | `/etc/systemd/system/netflow-qdisc.service` | 端口限速开机自启服务 |
 | `/usr/local/sbin/netflow-initcwnd.sh` | 首包窗口恢复脚本（`> 100 Mbps` 时生成） |
 | `/etc/systemd/system/netflow-initcwnd.service` | 首包窗口开机恢复服务（未由 networkd 接管时使用） |
+
+---
+
+# vkit · 新机初始化与日常维护
+
+```
+bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/vkit/main/vkit.sh)
+```
+
+第一次运行会装到 `/usr/local/bin/vkit`，之后直接敲 `vkit`。
+
+| 指令 | 说明 |
+| --- | --- |
+| `vkit` | 菜单 |
+| `vkit new 300` | 新机一条龙：基础工具 → ZRAM → TCP 调优(netflow 300，原版 BBR + fq，不换内核) |
+| `vkit base` | apt 更新 + 常用工具 |
+| `vkit zram` | ZRAM（内存一半，最多 4G，lz4，swappiness=1；会核对是否真的挂上） |
+| `vkit tcp [Mbps]` | 调用 netflow |
+| `vkit docker` | 装 Docker + 容器日志自动轮转（10M × 3） |
+| `vkit update` | 系统更新（含 grub 盘编号自检）；`--reboot` 需要时重启，`--dry-run` 只看不动 |
+| `vkit update --lowdisk` | 小盘机：停容器 → 删镜像腾空间 → 升级 → 按原版本拉回镜像；后台运行，日志 `/var/log/vkit-update.log` |
+| `vkit docker-update` | 更新所有 compose 项目，先记录旧版本（digest）；`--dry-run` 只列出有新版本的 |
+| `vkit docker-rollback` | 按上一次记录退回旧版本 |
+| `vkit clean` | 清 apt 缓存、旧包、日志（>100M）、悬空镜像 |
+| `vkit status` | 当前状态 |
+
+本仓库公开，不放任何密钥：Komari 等需要密钥的步骤手动做；机器专属参数在运行时传入。
