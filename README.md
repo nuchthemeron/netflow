@@ -1,40 +1,35 @@
-# vkit · NetFlow
+# NetFlow
 
-专为高延迟网络链路设计的确定性 Linux TCP 吞吐优化与流控工具。
-
-基于 `tcpfit` (v0.5.9) 核心数学推导模型构建，彻底剥离第三方测速依赖，以固定 **220ms** 高延迟为 BDP 基准，通过单一带宽数值实现内核缓冲区计算与网卡队列调度的精准联动。
+新 VPS 初始化与 TCP 调优工具（Debian / Ubuntu）。一个命令，全部功能都在菜单里。
 
 ## 快速开始
 
-在终端以 `root` 权限执行以下命令，唤出交互式面板并自动完成本地全局命令注册：
+以 `root` 运行：
 
 ```
-bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/vkit/main/netflow.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/netflow/main/netflow.sh)
 ```
 
-> **提示**：若刚在仓库提交完代码更新，可在链接末尾追加 `?t=$(date +%s)` 绕过 GitHub CDN 缓存立即拉取最新版：
->
->
->
-> ```
-> bash <(curl -fsSL "https://raw.githubusercontent.com/nuchthemeron/vkit/main/netflow.sh?t=$(date +%s)")
-> ```
+第一次运行会装到 `/usr/local/bin/netflow`，之后直接敲 `netflow` 打开菜单。
 
-## 日常快捷指令
+> 刚提交完更新想立刻拉到最新版，可在链接后加 `?t=$(date +%s)` 绕过 GitHub CDN 缓存。
 
-首次运行后，脚本会自动安装至 `/usr/local/bin/netflow`。日常维护可直接通过终端快速调用：
+## 菜单
 
-| 指令 | 说明 |
+| 菜单项 | 说明 |
 | --- | --- |
-| `netflow` | 唤出交互式管理主面板 |
-| `netflow <Mbps>` | **二次调参**：直接按指定带宽计算内存并下发流控（如 `netflow 300` 或 `netflow 1000`） |
-| `netflow status` | 查看当前内核核心参数、出厂基线同行对比及系统健康度 (Health) |
-| `netflow check` | 逐项检查调优是否生效（内核参数、队列与限速、IPv4/IPv6 首包窗口、开机恢复），全部正常返回 0，适合更新或重启后跑一次 |
-| `netflow rollback` | 一键还原至出厂默认状态，并在还原成功后自动重置基线快照 |
-| `netflow uninstall` | 彻底卸载（先执行出厂还原，再清理全部配置文件与快捷命令） |
-| `netflow help` | 查看命令行帮助指南 |
+| 1. 新机一条龙 | 问一次带宽，依次做：基础工具 → ZRAM → TCP 调优 |
+| 2. TCP 调优 | 设定带宽并优化 / 检查是否生效 / 查看参数与出厂对比 / 还原出厂 |
+| 3. ZRAM 内存压缩 | 内存一半，最多 4G，lz4（内核不支持时自动换算法），swappiness=1；会核对是否真的挂上 |
+| 4. 基础工具 | apt 升级 + 常用工具 |
+| 5. 安装 Docker | 官方脚本安装 + 容器日志自动轮转（10M × 3） |
+| 6. 系统更新 | 普通更新（含 grub 盘编号自检，需要时问是否重启）/ 小盘模式（后台：停容器 → 删镜像腾空间 → 升级 → 按原版本拉回）/ 只看不动 |
+| 7. Docker 项目 | compose 项目检查新版本 / 全部更新（先记下旧版本）/ 回滚到上次更新前 |
+| 8. 系统清理 | 旧包、apt 缓存、超过 100M 的日志、悬空镜像 |
 
-## 核心机制与分流策略
+给自动化脚本用的非交互入口写在 `netflow.sh` 开头的注释里，平时不用记。
+
+## TCP 调优原理
 
 当你输入一个正整数目标带宽（单位 Mbps）时，系统将自动执行以下三层调优：
 
@@ -58,38 +53,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/vkit/main/netfl
 ## 文件路径清单
 
 | 路径 | 用途说明 |
-| --- | --- |
-| `/usr/local/bin/netflow` | 全局快捷命令本体 |
-| `/var/lib/netflow/origin.snapshot` | 首次调优前锁定的纯净出厂基线快照 |
-| `/etc/sysctl.d/99-netflow.conf` | 内核网络与缓冲区调优持久化配置 |
-| `/usr/local/sbin/netflow-qdisc.sh` | TC 网卡队列整形执行脚本（仅 `< 1000 Mbps` 模式生成） |
-| `/etc/systemd/system/netflow-qdisc.service` | 端口限速开机自启服务 |
-| `/usr/local/sbin/netflow-initcwnd.sh` | 首包窗口恢复脚本（`> 100 Mbps` 时生成） |
-| `/etc/systemd/system/netflow-initcwnd.service` | 首包窗口开机恢复服务（未由 networkd 接管时使用） |
+|
+| `/etc/sysctl.d/99-netflow-zram.conf` | ZRAM 配套的 swappiness / page-cluster |
+| `/var/lib/netflow/docker-digests-*.txt` | Docker 项目更新前记下的版本，用于回滚 |
+| `/var/log/netflow-update.log` | 系统更新日志（小盘模式在后台运行，看这里） |
 
----
-
-# vkit · 新机初始化与日常维护
-
-```
-bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/vkit/main/vkit.sh)
-```
-
-第一次运行会装到 `/usr/local/bin/vkit`，之后直接敲 `vkit`。
-
-| 指令 | 说明 |
-| --- | --- |
-| `vkit` | 菜单 |
-| `vkit new 300` | 新机一条龙：基础工具 → ZRAM → TCP 调优(netflow 300，原版 BBR + fq，不换内核) |
-| `vkit base` | apt 更新 + 常用工具 |
-| `vkit zram` | ZRAM（内存一半，最多 4G，lz4，swappiness=1；会核对是否真的挂上） |
-| `vkit tcp [Mbps]` | 调用 netflow |
-| `vkit docker` | 装 Docker + 容器日志自动轮转（10M × 3） |
-| `vkit update` | 系统更新（含 grub 盘编号自检）；`--reboot` 需要时重启，`--dry-run` 只看不动 |
-| `vkit update --lowdisk` | 小盘机：停容器 → 删镜像腾空间 → 升级 → 按原版本拉回镜像；后台运行，日志 `/var/log/vkit-update.log` |
-| `vkit docker-update` | 更新所有 compose 项目，先记录旧版本（digest）；`--dry-run` 只列出有新版本的 |
-| `vkit docker-rollback` | 按上一次记录退回旧版本 |
-| `vkit clean` | 清 apt 缓存、旧包、日志（>100M）、悬空镜像 |
-| `vkit status` | 当前状态 |
 
 本仓库公开，不放任何密钥：Komari 等需要密钥的步骤手动做；机器专属参数在运行时传入。

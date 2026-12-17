@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
-# NetFlow — 确定性 TCP 吞吐优化与流控工具
-# 核心算法源自 tcpfit (v0.5.9) | 零测速依赖 · 固定 220ms 跨国 BDP 基准 · 1000Mbps 智能分流
+# NetFlow — 新 VPS 初始化与 TCP 调优 (Debian / Ubuntu)
 #
-# 快捷指令:
-#   netflow                  唤出交互式主面板
-#   netflow <正整数带宽>     直接设定目标带宽并优化 (如: netflow 300 或 netflow 1000)
-#   netflow status           查看当前核心参数、出厂基线对比与系统健康度
-#   netflow check            逐项检查调优是否生效 (适合更新或重启后跑一次)
-#   netflow rollback         还原出厂设置并重置基线快照
-#   netflow uninstall        彻底卸载 NetFlow (还原出厂 + 清理全部文件)
-#   netflow help             显示此帮助指南
+# 用法: 直接运行 netflow 打开菜单, 所有功能都在菜单里。
+#   bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/netflow/main/netflow.sh)
+# 第一次运行会装到 /usr/local/bin/netflow, 之后敲 netflow 即可。
+#
+# TCP 调优算法源自 tcpfit (v0.5.9): 固定 220ms 跨国 BDP 基准, 原版 BBR + fq, 不换内核;
+# 带宽 <1000 Mbps 用 HTB 限速 + fq, >=1000 用纯 fq。
+#
+# 给自动化脚本用的非交互入口 (菜单里都有同样的功能, 平时不用记):
+#   netflow <Mbps>               按带宽做 TCP 调优
+#   netflow check                检查 TCP 调优是否生效 (全部正常返回 0)
+#   netflow status | rollback    TCP 参数与出厂对比 / 还原出厂
+#   netflow new <Mbps>           新机一条龙: 基础工具 → ZRAM → TCP
+#   netflow update [--lowdisk] [--reboot] [--dry-run]
+#   netflow docker-update [--dry-run] | docker-rollback [记录文件]
+#
+# 本仓库是公开的: 这里不放任何密钥 (Komari 等需要密钥的步骤手动做)。
 
 set -uo pipefail
 umask 022
 
-VERSION="1.9"
+VERSION="2.0"
 FIXED_RTT=220
 FIXED_ROLE="proxy"
 SHAPE_MAX_BW=1000
 
 # GitHub Raw 直链：支持 bash <(curl ...) 运行时自动安装或更新 /usr/local/bin/netflow
-SELF_RAW_URL="${NETFLOW_RAW_URL:-https://raw.githubusercontent.com/nuchthemeron/vkit/main/netflow.sh}"
+SELF_RAW_URL="${NETFLOW_RAW_URL:-https://raw.githubusercontent.com/nuchthemeron/netflow/main/netflow.sh}"
 
 STATE_DIR="/var/lib/netflow"
 SNAPSHOT="$STATE_DIR/origin.snapshot"
@@ -35,8 +42,12 @@ NETWORKD_DIR="/etc/systemd/network"
 INITCWND_DROPIN_NAME="50-netflow-initcwnd.conf"
 INITCWND_MARKER="$STATE_DIR/initcwnd.owned"
 INITCWND_VALS="$STATE_DIR/initcwnd.vals"
+ZRAM_SYSCTL="/etc/sysctl.d/99-netflow-zram.conf"
 SELF_PATH="/usr/local/bin/netflow"
 LOCK_FILE="/var/lock/netflow.lock"
+BASE_PKGS="curl wget nano git unzip htop sudo gnupg lsb-release ca-certificates"
+export DEBIAN_FRONTEND=noninteractive
+
 
 # ── 视觉与排版 (Apple 极简风) ───────────────────────────────────────────────
 if [ -t 1 ]; then
@@ -143,7 +154,12 @@ self_install(){
   [ "$(id -u)" = 0 ] || return 0
   case "$0" in "$SELF_PATH") return 0 ;; esac
   if [ -f "$0" ] && [ -r "$0" ]; then
-    cp -f "$0" "$SELF_PATH" 2>/dev/null && chmod 755 "$SELF_PATH" 2>/dev/null || true
+    # 先复制到临时文件再 mv: 不覆盖正在运行的旧文件 (bash 边跑边读脚本, 原地覆盖会让开着的旧菜单错乱)
+    if cp -f "$0" "${SELF_PATH}.tmp" 2>/dev/null && chmod 755 "${SELF_PATH}.tmp"; then
+      mv -f "${SELF_PATH}.tmp" "$SELF_PATH"
+    else
+      rm -f "${SELF_PATH}.tmp"
+    fi
   elif [ -n "$SELF_RAW_URL" ] && command -v curl >/dev/null 2>&1; then
     local inst_ver=""
     [ -f "$SELF_PATH" ] && inst_ver=$(sed -n 's/^VERSION="\([^"]*\)".*/\1/p' "$SELF_PATH" 2>/dev/null || echo "")
@@ -159,27 +175,47 @@ self_install(){
   fi
 }
 
-# ── 帮助说明 (netflow help) ─────────────────────────────────────────────────
-usage_help(){
-  echo
-  printf "  ${bold}NetFlow${plain} — 确定性 TCP 吞吐优化与流控工具              ${dim}v%s${plain}\n" "$VERSION"
-  rule
-  printf "  ${bold}交互面板${plain}\n"
-  kv "netflow"          "唤出交互式主面板 (推荐日常使用)"
-  echo
-  printf "  ${bold}无交互快捷指令${plain}\n"
-  kv "netflow <Mbps>"   "按指定带宽计算内存并配置流控 (如: netflow 300)"
-  kv ""                 "${dim}· 输入 < 1000  : 开启 HTB 精准限速 + fq 平滑发包${plain}"
-  kv ""                 "${dim}· 输入 >= 1000 : 挂载纯 fq 队列释放多核物理满速${plain}"
-  kv "netflow status"   "查看当前核心参数、出厂基线对比与系统健康度"
-  kv "netflow check"    "逐项检查调优是否生效 (内核参数、队列、限速、首包窗口)"
-  kv "netflow rollback" "一键还原至出厂默认设置，并重置基线快照"
-  kv "netflow uninstall" "彻底卸载 NetFlow (还原出厂 + 清理全部残留文件)"
-  kv "netflow help"     "显示本帮助说明 (别名: -h, --help)"
-  rule
-  echo
-}
 
+# ── 通用小工具 ──────────────────────────────────────────────────────────────
+step(){ printf '\n  %s%s%s\n' "$bold" "$*" "$plain"; }
+need_apt(){ command -v apt-get >/dev/null 2>&1 || die "只支持 Debian / Ubuntu (没找到 apt-get)"; }
+ask(){ prompt_input "$@"; }
+yes_no(){ local a; a=$(ask "$1 [y/N]: ") || return 1; [[ "$a" =~ ^[Yy]$ ]]; }
+
+virt_type(){
+  command -v systemd-detect-virt >/dev/null 2>&1 && { systemd-detect-virt 2>/dev/null || echo none; return; }
+  [ -d /proc/vz ] && { echo openvz; return; }
+  grep -qa container=lxc /proc/1/environ 2>/dev/null && { echo lxc; return; }
+  echo unknown
+}
+is_container(){ case "$(virt_type)" in openvz|lxc|lxc-libvirt|docker|podman|systemd-nspawn|wsl) return 0 ;; esac; return 1; }
+
+# 旧版 vkit 合并进 netflow: 搬走它留下的记录, 删掉旧命令 (重复运行无害)
+migrate_vkit(){
+  [ "$(id -u)" = 0 ] || return 0
+  # 旧版小盘更新正在进行 (重启后还要续跑) 时先不动
+  [ -f /etc/systemd/system/vkit-update.service ] && return 0
+  systemctl is-active -q vkit-update-run 2>/dev/null && return 0
+  local f moved=0
+  if [ -d /var/lib/vkit ]; then
+    mkdir -p "$STATE_DIR"
+    for f in /var/lib/vkit/docker-digests-*.txt; do
+      [ -f "$f" ] && mv -f "$f" "$STATE_DIR/" && moved=1
+    done
+    rm -rf /var/lib/vkit
+  fi
+  if [ -f /etc/sysctl.d/99-vkit-swappiness.conf ]; then
+    [ -f "$ZRAM_SYSCTL" ] || cp -f /etc/sysctl.d/99-vkit-swappiness.conf "$ZRAM_SYSCTL"
+    rm -f /etc/sysctl.d/99-vkit-swappiness.conf
+  fi
+  [ -f /var/log/vkit-update.log ] && { cat /var/log/vkit-update.log >>/var/log/netflow-update.log; rm -f /var/log/vkit-update.log; }
+  if [ -e /usr/local/bin/vkit ]; then
+    rm -f /usr/local/bin/vkit
+    info "旧的 vkit 命令已合并进 netflow, 已删除"
+  fi
+  [ "$moved" = 1 ] && info "旧的 Docker 更新记录已搬到 $STATE_DIR"
+  return 0
+}
 # ── 环境检测 ────────────────────────────────────────────────────────────────
 route_field(){
   local key="$1" line="${2-}"
@@ -801,13 +837,12 @@ run_check(){
   iface=$(detect_iface)
 
   echo
-  printf "  %s生效检查%s  %s%s · %s%s\n" "$bold" "$plain" "$dim" "$(uname -r)" "${iface:-?}" "$plain"
-  rule
   if [ ! -f "$SYSCTL_FILE" ]; then
-    warn "还没有调优 (找不到 $SYSCTL_FILE)，先运行: netflow <带宽>"
-    rule
+    warn "还没有调优 (找不到 $SYSCTL_FILE)，先在菜单「TCP 调优」里设定带宽"
     return 1
   fi
+  printf "  %s生效检查%s  %s%s · %s%s\n" "$bold" "$plain" "$dim" "$(uname -r)" "${iface:-?}" "$plain"
+  rule
   target=$(sed -n 's/^# Target=\([0-9]*\)Mbps.*/\1/p' "$SYSCTL_FILE" 2>/dev/null)
 
   # 1. 配置文件里的每一项和内核实际值逐项比对
@@ -887,6 +922,7 @@ run_check(){
 
 # ── 功能 1: 设定带宽与优化 (完整保留原版 tcpfit 核心诊断打印) ───────────────
 apply_tuning(){
+  take_lock
   local input_bw; input_bw=$(strip_zeros "$1")
   local iface ram
   iface=$(detect_iface); [ -n "$iface" ] || die "未检测到默认路由网卡"
@@ -1076,6 +1112,7 @@ EOF
 
 # ── 功能 3: 还原出厂设置 (含快照安全销毁闭环) ───────────────────────────────
 rollback_origin(){
+  take_lock
   local quiet="${1:-0}"
   local iface failed=0; iface=$(detect_iface)
   echo
@@ -1136,140 +1173,605 @@ rollback_origin(){
   [ "$quiet" = 1 ] || show_status
 }
 
-# ── 隐藏式 CLI 彻底卸载功能 (netflow uninstall) ─────────────────────────────
-uninstall_self(){
-  rollback_origin 1
-  rm -rf "$STATE_DIR" "$LOCK_FILE" "$SELF_PATH" 2>/dev/null || true
-  ok "NetFlow 已彻底卸载，所有配置与快捷命令已清除"
-  echo
+
+# ── 1. 基础工具 ─────────────────────────────────────────────────────────────
+mod_base(){
+  need_apt; step "基础工具"
+  apt-get update -q || die "apt-get update 失败"
+  apt-get -y -q -o Dpkg::Options::=--force-confold upgrade || warn "系统升级有报错, 继续"
+  # shellcheck disable=SC2086
+  apt-get -y -q install $BASE_PKGS || die "常用工具安装失败"
+  ok "系统已更新, 常用工具已装好"
 }
 
-# ── 交互式主界面 (Apple 极简风) ─────────────────────────────────────────────
-show_panel(){
-  local iface ram cc rate buf target_bw status_str
+# ── 2. ZRAM ────────────────────────────────────────────────────────────────
+mod_zram(){
+  need_apt; step "ZRAM 内存压缩"
+  is_container && { warn "容器类 VPS ($(virt_type)) 不能用 ZRAM, 跳过"; return 0; }
+  # 精简/云内核可能没带 zram 模块: 先确认, 没有就跳过, 不装没用的包
+  if ! modinfo zram >/dev/null 2>&1 && [ ! -e /sys/class/zram-control ] && [ ! -e /sys/block/zram0 ]; then
+    warn "当前内核 $(uname -r) 没有 zram 模块, 跳过"; return 0
+  fi
+  # 已有别的 ZRAM 方案 (systemd zram-generator) 时不叠加第二套
+  local units; units=$(systemctl list-units --all --no-legend 2>/dev/null || true)
+  if [ -f /etc/systemd/zram-generator.conf ] || [[ "$units" == *systemd-zram-setup@* ]]; then
+    warn "检测到 systemd zram-generator 已在管理 ZRAM, 不再重复配置"; return 0
+  fi
+  modprobe zram num_devices=1 2>/dev/null || true
+  dpkg -s zram-tools >/dev/null 2>&1 || {
+    apt-get update -q && apt-get -y -q install zram-tools || die "zram-tools 安装失败"; }
+
+  # 压缩算法: 优先 lz4 (快), 内核不支持就退到 zstd / lzo-rle
+  local algo=lz4 avail=""
+  [ -r /sys/block/zram0/comp_algorithm ] && avail=$(cat /sys/block/zram0/comp_algorithm)
+  if [ -n "$avail" ] && [[ " ${avail//[\[\]]/} " != *" lz4 "* ]]; then
+    for a in zstd lzo-rle lzo; do [[ " ${avail//[\[\]]/} " == *" $a "* ]] && { algo=$a; break; }; done
+    info "内核不支持 lz4, 改用 $algo"
+  fi
+
+  local total size
+  total=$(awk '/^MemTotal:/{printf "%d", $2/1024}' /proc/meminfo)
+  size=$(( total / 2 )); [ "$size" -gt 4096 ] && size=4096
+  cat > /etc/default/zramswap <<CONF
+# 由 netflow 生成: 内存一半, 最多 4G
+ALGO=$algo
+SIZE=$size
+PRIORITY=100
+CONF
+
+  # swappiness=1: 尽量不换页, 只在真正吃紧时才用 ZRAM
+  # page-cluster=0: ZRAM 在内存里, 不需要磁盘式的成批预读, 一次只读一页延迟更低
+  cat > "$ZRAM_SYSCTL" <<CONF
+vm.swappiness = 1
+vm.page-cluster = 0
+CONF
+  rm -f /etc/sysctl.d/99-swappiness.conf /etc/sysctl.d/99-vkit-swappiness.conf   # 旧的同类设置, 合并到上面这个文件
+  grep -qsE '^[[:space:]]*vm\.(swappiness|page-cluster)' /etc/sysctl.conf &&
+    warn "/etc/sysctl.conf 里也写了 swappiness/page-cluster, 可能和这里冲突, 建议删掉那几行"
+  sysctl -q -p "$ZRAM_SYSCTL" || true
+
+  systemctl enable zramswap >/dev/null 2>&1 || true
+  systemctl restart zramswap || true
+  # 结果核对: 没真正挂上就明确报错, 不假装成功
+  local swaps; swaps=$(swapon --show=NAME --noheadings 2>/dev/null || true)
+  if [[ "$swaps" == *zram* ]]; then
+    ok "ZRAM ${size} MB ($algo, 优先级 100), swappiness=1"
+  else
+    warn "ZRAM 没有挂上, 最近日志:"; journalctl -u zramswap -n 10 --no-pager 2>/dev/null | sed 's/^/    /'
+    return 1
+  fi
+  # 已有磁盘 swap 时说明一下: ZRAM 优先级更高, 先用 ZRAM, 磁盘 swap 只做兜底
+  [ -n "$(printf '%s\n' "$swaps" | awk '!/zram/ && NF')" ] &&
+    info "还有磁盘 swap, 优先级比 ZRAM 低, 只在 ZRAM 用满后才会用到"
+  swapon --show 2>/dev/null | sed 's/^/    /'
+}
+
+
+# ── 4. Docker ──────────────────────────────────────────────────────────────
+mod_docker(){
+  step "Docker"
+  if command -v docker >/dev/null 2>&1; then
+    ok "Docker 已安装: $(docker --version 2>/dev/null)"
+  else
+    curl -fsSL https://get.docker.com | sh || die "Docker 安装失败"
+  fi
+  # 容器日志自动轮转: 每个容器最多 3 个 10M 文件, 不用再手动 truncate
+  if [ ! -s /etc/docker/daemon.json ]; then
+    mkdir -p /etc/docker
+    printf '{\n  "log-driver": "json-file",\n  "log-opts": { "max-size": "10m", "max-file": "3" }\n}\n' > /etc/docker/daemon.json
+    systemctl restart docker && ok "已设容器日志轮转 (10M × 3), 对之后新建的容器生效"
+  else
+    info "/etc/docker/daemon.json 已存在, 不改动"
+  fi
+}
+
+# ── 6. 系统清理 ─────────────────────────────────────────────────────────────
+mod_clean(){
+  step "系统清理"
+  local before; before=$(df -m / | awk 'NR==2{print $4}')
+  command -v apt-get >/dev/null 2>&1 && { apt-get -y -q autoremove --purge >/dev/null; apt-get -q clean; }
+  command -v journalctl >/dev/null 2>&1 && journalctl --vacuum-size=100M >/dev/null 2>&1
+  command -v docker >/dev/null 2>&1 && docker image prune -f >/dev/null 2>&1
+  local after; after=$(df -m / | awk 'NR==2{print $4}')
+  ok "清理完成, 释放约 $(( after - before )) MB (旧内核/无用包、apt 缓存、超过 100M 的日志、悬空镜像)"
+}
+
+# ── 7. 系统更新 ────────────────────────────────────────────────────────────
+# 参数都可以用同名环境变量覆盖, 例如: DISK_RATIO=60 PULL_FIRST="node" netflow update --lowdisk
+UPD_LOG=/var/log/netflow-update.log
+UPD_STATE=$STATE_DIR/update-state              # 小盘模式记录: 项目|目录|配置文件|镜像|digest|大小MB
+UPD_ENV=$STATE_DIR/update.env                  # 小盘模式参数, 重启后续跑时读回
+UPD_UNIT=/etc/systemd/system/netflow-update.service
+LOWDISK_WARN_MB=${LOWDISK_WARN_MB:-500}       # 普通模式: 根分区可用低于它就建议改用 --lowdisk
+LOWDISK_MIN_MB=${LOWDISK_MIN_MB:-300}         # 小盘模式: 停容器删镜像后至少要有这么多才升级
+PULL_MARGIN_MB=${PULL_MARGIN_MB:-20}          # 小盘模式: 拉每个镜像时额外留的余量
+DISK_RATIO=${DISK_RATIO:-100}                 # 小盘模式: 镜像实际占盘 ≈ 标称大小 × 这个百分比 (btrfs 压缩盘约 60)
+PULL_FIRST=${PULL_FIRST:-}                    # 小盘模式: 先拉起哪些 compose 项目 (项目名或目录名, 空格分隔)
+APT_O=(-o DPkg::Lock::Timeout=300 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+UPD_BG=0
+
+free_mb(){ sync; df -m / | awk 'NR==2{print $4}'; }
+ulog(){
+  if [ "$UPD_BG" = 1 ]; then printf '[%s] %s\n' "$(date '+%F %T')" "$*"
+  else printf '[%s] %s\n' "$(date '+%F %T')" "$*" >>"$UPD_LOG"; info "$*"; fi
+}
+
+# 镜像对应的仓库 digest (repo@sha256:...); 本地构建的镜像没有, 返回空
+img_digest(){
+  local img=$1 repo tag d
+  [[ "$img" == *@sha256:* ]] && { echo "$img"; return; }
+  tag=${img##*:}; repo=$img; [[ "$img" == *:* && "$tag" != */* ]] && repo=${img%:*}
+  for d in $(docker image inspect -f '{{range .RepoDigests}}{{.}} {{end}}' "$img" 2>/dev/null); do
+    [ "${d%@*}" = "$repo" ] && { echo "$d"; return; }
+  done
+  docker image inspect -f '{{index .RepoDigests 0}}' "$img" 2>/dev/null || true
+}
+
+# 在 compose 项目里执行: compose_run 项目 目录 配置文件(逗号分隔) 子命令...
+compose_run(){
+  local proj=$1 dir=$2 cfg=$3 f a=(); shift 3
+  local IFS=,; for f in $cfg; do a+=(-f "$f"); done; unset IFS
+  (cd "$dir" && docker compose -p "$proj" "${a[@]}" "$@")
+}
+
+# 正在运行的 compose 容器: 项目|目录|配置文件|服务|容器名|镜像
+running_compose(){
+  docker ps --format '{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.project.working_dir"}}|{{.Label "com.docker.compose.project.config_files"}}|{{.Label "com.docker.compose.service"}}|{{.Names}}|{{.Image}}' 2>/dev/null
+}
+
+# grub 自检: 记录的安装盘不存在时 (换盘 / 克隆后盘编号变了) 改成当前系统盘, 否则 grub-pc 升级会失败
+grub_check(){
+  dpkg -s grub-pc >/dev/null 2>&1 || return 0
+  local dev d missing="" disk now="" l
+  dev=$(debconf-show grub-pc 2>/dev/null | awk -F': ' '/grub-pc\/install_devices:/{print $2}')
+  [ -n "$dev" ] || return 0
+  for d in ${dev//,/ }; do [ -e "$d" ] || missing="$missing $d"; done
+  [ -z "$missing" ] && { ulog "grub 自检: $dev 存在"; return 0; }
+  disk=$(lsblk -no pkname "$(findmnt -nvo SOURCE /)" 2>/dev/null | head -1)
+  [ -n "$disk" ] || { ulog "!! grub 自检: 记录的盘$missing 不存在, 也找不到当前系统盘, 需要手动处理"; return 1; }
+  for l in /dev/disk/by-id/*; do
+    [[ "$l" == *-part* ]] && continue
+    [ "$(readlink -f "$l")" = "/dev/$disk" ] && { now=$l; break; }
+  done
+  now=${now:-/dev/$disk}
+  if [ "${1:-}" = dry ]; then ulog "grub 自检: 记录的盘$missing 不存在, 会改成 $now (dry-run, 没改)"; return 0; fi
+  echo "grub-pc grub-pc/install_devices multiselect $now" | debconf-set-selections
+  ulog "grub 自检: 记录的盘$missing 不存在, 已改成 $now"
+}
+
+mod_update(){
+  local lowdisk=0 reboot=0 dry=0 a
+  for a in "$@"; do case "$a" in
+    --lowdisk) lowdisk=1 ;; --reboot) reboot=1 ;; --dry-run) dry=1 ;;
+    *) die "update 不认识的参数: $a (可用: --lowdisk --reboot --dry-run)" ;;
+  esac; done
+  need_apt; mkdir -p "$STATE_DIR"
+  [ "$lowdisk" = 1 ] && { lowdisk_start "$dry"; return; }
+  step "系统更新 (普通模式)"
+  local free; free=$(free_mb)
+  if [ "$free" -lt "$LOWDISK_WARN_MB" ]; then
+    warn "根分区只剩 ${free} MB, 普通模式可能把盘写满; 小盘机建议改用「小盘模式」"
+    [ "$dry" = 1 ] || { yes_no "  仍用普通模式继续?" || die "已取消"; }
+  fi
+  if [ "$dry" = 1 ]; then
+    info "dry-run: 用现有软件列表估算 (没有 apt update)"
+    info "可升级 $(apt-get -s "${APT_O[@]}" full-upgrade 2>/dev/null | grep -c '^Inst') 个包, 根分区可用 ${free} MB"
+    grub_check dry
+    info "会执行: apt update → full-upgrade → autoremove --purge → clean; 不动 Docker 镜像"
+    return 0
+  fi
+  local before; before=$(docker ps --format '{{.Names}}' 2>/dev/null | sort)
+  ulog "===== 普通模式开始, 可用 ${free} MB"
+  grub_check
+  apt-get "${APT_O[@]}" update -q || die "apt update 失败"
+  apt-get "${APT_O[@]}" -y -q full-upgrade || die "full-upgrade 失败, 看上面的报错"
+  apt-get "${APT_O[@]}" -y -q autoremove --purge
+  apt-get -q clean
+  ulog "升级完成, 可用 $(free_mb) MB"
+  if [ ! -f /var/run/reboot-required ]; then ok "系统已是最新, 不需要重启"; return 0; fi
+  warn "需要重启: $(tr '\n' ' ' </var/run/reboot-required.pkgs 2>/dev/null)"
+  [ "$reboot" = 1 ] || { info "确认后手动重启"; return 0; }
+  local after missing; after=$(docker ps --format '{{.Names}}' 2>/dev/null | sort)
+  missing=$(comm -23 <(printf '%s\n' "$before") <(printf '%s\n' "$after") | grep . || true)
+  if [ -n "$missing" ]; then
+    warn "这些容器升级前在跑, 现在没在跑, 先不重启: $(echo $missing)"; return 1
+  fi
+  ulog "容器都在跑, 10 秒后重启"; sleep 10; systemctl reboot
+}
+
+# ── 小盘模式: 停容器 → 删镜像 → 升级 → 需要就重启 → 按原 digest 逐个拉回 ──
+lowdisk_record(){   # 写 $UPD_STATE; 有拉不回来的容器就返回 1
+  local proj dir cfg svc name img dig size bad=0
+  : >"$UPD_STATE.new"
+  while IFS='|' read -r proj dir cfg svc name img; do
+    if [ -z "$proj" ] || [ -z "$dir" ]; then ulog "!! 容器 $name 不是 compose 启动的, 小盘模式拉不回来"; bad=1; continue; fi
+    dig=$(img_digest "$img")
+    [ -n "$dig" ] || { ulog "!! 容器 $name 的镜像 $img 是本地构建的, 删了拉不回来"; bad=1; continue; }
+    size=$(docker image inspect -f '{{.Size}}' "$img" | awk '{printf "%d", $1/1048576+1}')
+    echo "$proj|$dir|$cfg|$img|$dig|$size" >>"$UPD_STATE.new"
+  done < <(running_compose)
+  # 同一个项目同一个镜像只记一次
+  awk '!seen[$0]++' "$UPD_STATE.new" >"$UPD_STATE"; rm -f "$UPD_STATE.new"
+  return "$bad"
+}
+
+lowdisk_start(){
+  local dry=$1
+  step "系统更新 (小盘模式)"
+  [ -x "$SELF_PATH" ] || die "$SELF_PATH 不存在, 先运行一次 netflow 让它装好自己"
+  info "参数: LOWDISK_MIN_MB=$LOWDISK_MIN_MB PULL_MARGIN_MB=$PULL_MARGIN_MB DISK_RATIO=$DISK_RATIO PULL_FIRST=${PULL_FIRST:-无}"
+  if [ "$dry" = 1 ]; then
+    local free total=0 p d i g s UPD_STATE=$STATE_DIR/update-state.dry
+    free=$(free_mb)
+    info "dry-run: 只看不动。根分区可用 ${free} MB"
+    lowdisk_record || warn "上面的容器小盘模式处理不了, 真跑会中止"
+    while IFS='|' read -r p d _ i g s; do
+      g=${g##*@sha256:}; info "会停掉并按原 digest 拉回: $p ($d)  $i  ${g:0:12}  ${s} MB"
+      total=$(( total + s * DISK_RATIO / 100 + PULL_MARGIN_MB ))
+    done <"$UPD_STATE"
+    rm -f "$UPD_STATE"
+    info "拉回全部镜像约需 ${total} MB"
+    info "可升级 $(apt-get -s "${APT_O[@]}" full-upgrade 2>/dev/null | grep -c '^Inst') 个包 (按现有软件列表估算)"
+    grub_check dry
+    [ -f /var/run/reboot-required ] && info "现在已有「需要重启」标记"
+    info "真跑会在后台运行, SSH 断开不影响; 日志 $UPD_LOG"
+    return 0
+  fi
+  systemctl is-active -q netflow-update-run 2>/dev/null && die "已经有一次小盘更新在跑: tail -f $UPD_LOG"
+  printf 'LOWDISK_MIN_MB=%q\nPULL_MARGIN_MB=%q\nDISK_RATIO=%q\nPULL_FIRST=%q\n' \
+    "$LOWDISK_MIN_MB" "$PULL_MARGIN_MB" "$DISK_RATIO" "$PULL_FIRST" >"$UPD_ENV"
+  systemd-run --unit=netflow-update-run --collect --no-block "$SELF_PATH" _lowdisk phase1 >/dev/null 2>&1 ||
+    die "systemd-run 启动失败"
+  ok "已在后台开始。容器会停几分钟, 需要时会自动重启并把容器拉回来"
+  info "看进度: tail -f $UPD_LOG"
+}
+
+lowdisk_make_room(){   # 参数 kernels: 同时删掉不是当前运行的旧内核 (只在重启后做)
+  ulog "腾空间前可用 $(free_mb) MB"
+  apt-get -q clean >/dev/null 2>&1
+  rm -f /var/cache/apt/*.bin
+  rm -rf /var/lib/apt/lists/*; mkdir -p /var/lib/apt/lists/partial   # 软件列表, 下次 apt update 会重新下载
+  docker image prune -f >/dev/null 2>&1
+  docker builder prune -a -f >/dev/null 2>&1
+  if [ "${1:-}" = kernels ]; then
+    local k run; run=$(uname -r)
+    for k in $(dpkg -l 'linux-image-[0-9]*' 2>/dev/null | awk '/^ii/{print $2}'); do
+      [ "$k" = "linux-image-$run" ] || { ulog "删旧内核 $k"; apt-get "${APT_O[@]}" -y -q purge "$k" >/dev/null 2>&1; }
+    done
+  fi
+  ulog "腾空间后可用 $(free_mb) MB"
+}
+
+lowdisk_bring_up(){
+  ulog "===== 拉起容器"
+  [ -s "$UPD_STATE" ] || { ulog "!! 没有记录文件 $UPD_STATE, 无法拉起"; return; }
+  [ -n "$(dpkg --audit 2>/dev/null)" ] && { ulog "有没装完的包, 先 dpkg --configure -a"; dpkg --configure -a >/dev/null 2>&1; }
+  lowdisk_make_room "${1:-}"
+  local order="" p d c i g s n w need have ok t
+  for w in $PULL_FIRST; do
+    order="$order $(awk -F'|' -v w="$w" '$1==w || $2 ~ "/"w"$" {print $1}' "$UPD_STATE" | head -1)"
+  done
+  order="$order $(cut -d'|' -f1 "$UPD_STATE" | awk '!s[$0]++')"
+  for p in $(printf '%s\n' $order | awk 'NF && !s[$0]++'); do
+    n=0
+    while IFS='|' read -r _ d c i g s; do
+      docker image inspect "$i" >/dev/null 2>&1 && continue
+      need=$(( s * DISK_RATIO / 100 + PULL_MARGIN_MB )); have=$(free_mb)
+      if [ "$have" -lt "$need" ]; then ulog "!! 空间不够拉 $i: 约需 ${need} MB, 只有 ${have} MB, 跳过"; n=1; continue; fi
+      ulog "拉 $i (约 ${s} MB, 可用 ${have} MB): $g"
+      ok=0
+      for t in 1 2 3; do docker pull -q "$g" >/dev/null 2>&1 && { ok=1; break; }; ulog "  第 $t 次拉取失败, 20 秒后重试"; sleep 20; done
+      if [ "$ok" = 1 ]; then docker tag "$g" "$i"; else ulog "!! 拉取 $i 失败"; n=1; fi
+    done < <(awk -F'|' -v p="$p" '$1==p' "$UPD_STATE")
+    [ "$n" = 1 ] && { ulog "!! 项目 $p 有镜像没拉回来, 不启动"; continue; }
+    IFS='|' read -r _ d c _ < <(awk -F'|' -v p="$p" '$1==p' "$UPD_STATE" | head -1)
+    if compose_run "$p" "$d" "$c" up -d --pull never >/dev/null 2>&1; then ulog "已拉起 $p (可用 $(free_mb) MB)"
+    else ulog "!! compose up 失败: $p ($d)"; fi
+  done
+  sleep 15
+  docker ps -a --format '{{.Names}} {{.Status}}' | while read -r l; do ulog "  $l"; done
+  ulog "===== 拉起结束, 可用 $(free_mb) MB"
+}
+
+lowdisk_phase1(){
+  ulog "===== 小盘模式阶段 1, 可用 $(free_mb) MB, 参数: LOWDISK_MIN_MB=$LOWDISK_MIN_MB PULL_MARGIN_MB=$PULL_MARGIN_MB DISK_RATIO=$DISK_RATIO PULL_FIRST=${PULL_FIRST:-无}"
+  lowdisk_record || { ulog "!! 有容器拉不回来, 中止 (什么都没动)"; return 1; }
+  sed 's/^/  记录: /' "$UPD_STATE"
+  trap 'ulog "阶段 1 出错退出"; lowdisk_bring_up' EXIT
+  grub_check || exit 1
+  local p d c
+  while IFS='|' read -r p d c; do compose_run "$p" "$d" "$c" down >/dev/null 2>&1; done < <(cut -d'|' -f1-3 "$UPD_STATE" | awk '!s[$0]++')
+  ulog "容器已停"
+  docker image prune -a -f >/dev/null; docker builder prune -a -f >/dev/null 2>&1
+  apt-get -q clean; journalctl --vacuum-size=20M >/dev/null 2>&1
+  ulog "镜像已删, 可用 $(free_mb) MB"
+  [ "$(free_mb)" -ge "$LOWDISK_MIN_MB" ] || { ulog "!! 可用不足 ${LOWDISK_MIN_MB} MB, 不升级"; exit 1; }
+  apt-get "${APT_O[@]}" update -q >/dev/null || { ulog "!! apt update 失败"; exit 1; }
+  ulog "待升级 $(apt list --upgradable 2>/dev/null | tail -n +2 | grep -c .) 个, 可用 $(free_mb) MB"
+  apt-get "${APT_O[@]}" -y -q full-upgrade || { ulog "!! full-upgrade 失败"; exit 1; }
+  apt-get -q clean
+  ulog "升级完成, 可用 $(free_mb) MB"
+  trap - EXIT
+  if [ -f /var/run/reboot-required ]; then
+    printf '[Unit]\nDescription=netflow update: continue after reboot\nAfter=network-online.target docker.service\nWants=network-online.target\n[Service]\nType=oneshot\nExecStart=%s _lowdisk phase2\n[Install]\nWantedBy=multi-user.target\n' "$SELF_PATH" >"$UPD_UNIT"
+    systemctl daemon-reload && systemctl enable -q netflow-update.service
+    ulog "需要重启, 开机后自动续跑"; sync; systemctl reboot
+  else
+    lowdisk_phase2
+  fi
+}
+
+lowdisk_phase2(){
+  trap 'lowdisk_bring_up kernels; systemctl disable -q netflow-update.service 2>/dev/null; rm -f "$UPD_UNIT"; systemctl daemon-reload; rm -f "$UPD_ENV"' EXIT
+  ulog "===== 阶段 2, 内核 $(uname -r)"
+  local i; for i in 1 2 3 4 5 6; do docker info >/dev/null 2>&1 && break; sleep 10; done
+}
+
+lowdisk_internal(){   # 由 systemd 调用: netflow _lowdisk phase1|phase2|bring_up
+  UPD_BG=1; exec >>"$UPD_LOG" 2>&1
+  # shellcheck disable=SC1090
+  [ -f "$UPD_ENV" ] && . "$UPD_ENV"
+  case "${1:-}" in
+    phase1) lowdisk_phase1 ;; phase2) lowdisk_phase2 ;; bring_up) lowdisk_bring_up ;;
+    *) ulog "不认识的阶段: ${1:-}"; exit 1 ;;
+  esac
+}
+
+# ── 8. Docker 更新 / 回滚 ──────────────────────────────────────────────────
+# 记录格式: 项目|目录|配置文件|服务|容器名|镜像|digest
+mod_docker_update(){
+  local dry=0 a; for a in "$@"; do case "$a" in --dry-run) dry=1 ;; *) die "docker-update 不认识的参数: $a" ;; esac; done
+  command -v docker >/dev/null 2>&1 || die "没装 Docker"
+  step "Docker 项目更新$([ "$dry" = 1 ] && echo ' (dry-run, 只看不动)')"
+  mkdir -p "$STATE_DIR"
+  local rows; rows=$(running_compose | awk -F'|' '$1!=""')
+  [ -n "$rows" ] || { info "没有在跑的 compose 项目"; return 0; }
+  local other; other=$(docker ps --format '{{.Label "com.docker.compose.project"}}|{{.Names}}' | awk -F'|' '$1==""{printf "%s ", $2}')
+  [ -n "${other// /}" ] && info "不是 compose 启动的容器不处理: $other"
+  local rec p d c s n i g remote
+  rec="$STATE_DIR/docker-digests-$(date +%Y%m%d-%H%M%S).txt"
+  while IFS='|' read -r p d c s n i; do echo "$p|$d|$c|$s|$n|$i|$(img_digest "$i")"; done <<<"$rows" >"$rec.tmp"
+  if [ "$dry" = 1 ]; then
+    while IFS='|' read -r p d c s n i g; do
+      remote=$(docker buildx imagetools inspect "$i" --format '{{.Manifest.Digest}}' 2>/dev/null || true)
+      if [ -z "$g" ]; then a="本地构建, 跳过"
+      elif [ -z "$remote" ]; then a="查不到远端版本"
+      elif [ "${g##*@}" = "$remote" ]; then a="已是最新"
+      else a="有新版本 ${remote:7:12}"; fi
+      g=${g##*@sha256:}; info "$p / $s: $i  当前 ${g:0:12} → $a"
+    done <"$rec.tmp"
+    rm -f "$rec.tmp"
+    info "真跑会: 清掉上次更新留下的旧镜像 → 记下当前 digest → 每个项目 pull + up -d --remove-orphans"
+    return 0
+  fi
+  mv "$rec.tmp" "$rec"
+  local freed; freed=$(docker image prune -f 2>/dev/null | awk '/reclaimed/{print $NF}')
+  info "已清掉上次更新留下的旧镜像 (${freed:-0B})"
+  local failed="" changed="" before after
+  while IFS='|' read -r p d c; do
+    before=$(docker ps -q --filter "label=com.docker.compose.project=$p" | xargs -r docker inspect -f '{{.Image}}' | sort | tr '\n' ' ')
+    if ! compose_run "$p" "$d" "$c" pull -q --ignore-buildable; then warn "$p: 拉取失败, 跳过"; failed="$failed $p"; continue; fi
+    if ! compose_run "$p" "$d" "$c" up -d --remove-orphans >/dev/null 2>&1; then warn "$p: 启动失败, 可在菜单「Docker 项目」里回滚"; failed="$failed $p"; continue; fi
+    after=$(docker ps -q --filter "label=com.docker.compose.project=$p" | xargs -r docker inspect -f '{{.Image}}' | sort | tr '\n' ' ')
+    if [ "$before" = "$after" ]; then ok "$p: 已是最新"; else ok "$p: 已更新"; changed="$changed $p"; fi
+  done < <(cut -d'|' -f1-3 "$rec" | awk '!s[$0]++')
+  info "更新前的版本记在 $rec"
+  [ -n "$changed" ] && info "有更新的项目:$changed; 有问题可在菜单「Docker 项目」里回滚"
+  [ -z "$failed" ] || { warn "失败的项目:$failed"; return 1; }
+}
+
+mod_docker_rollback(){
+  command -v docker >/dev/null 2>&1 || die "没装 Docker"
+  local rec=${1:-$(ls -1t "$STATE_DIR"/docker-digests-*.txt 2>/dev/null | head -1)}
+  [ -f "$rec" ] || die "没有找到更新记录 ($STATE_DIR/docker-digests-*.txt)"
+  step "Docker 回滚到 $(basename "$rec") 记录的版本"
+  local p d c s n i g bad
+  while IFS='|' read -r p d c; do
+    bad=0
+    while IFS='|' read -r _ _ _ s n i g; do
+      [ -n "$g" ] || { info "$p / $s: 本地构建的镜像, 跳过"; continue; }
+      if ! docker image inspect "$g" >/dev/null 2>&1; then docker pull -q "$g" >/dev/null || { warn "$p / $s: 拉不到 $g"; bad=1; continue; }; fi
+      docker tag "$g" "$i"
+    done < <(awk -F'|' -v p="$p" '$1==p' "$rec")
+    [ "$bad" = 1 ] && { warn "$p: 有镜像拿不到, 不动它"; continue; }
+    compose_run "$p" "$d" "$c" up -d --pull never >/dev/null 2>&1 && ok "$p: 已回到记录的版本" || warn "$p: 启动失败"
+  done < <(cut -d'|' -f1-3 "$rec" | awk '!s[$0]++')
+  info "注意: 下次更新会再拉最新版; 想一直停在旧版, 在 compose 文件里写死版本"
+}
+
+
+# ── 新机一条龙 ─────────────────────────────────────────────────────────────
+mod_new(){
+  local bw="${1:-}"
+  if [ -z "$bw" ] && have_tty; then
+    bw=$(ask "  这台机的目标带宽 (Mbps, 如 300; 直连回国 240~300, 纯落地 1000): ") || bw=""
+  fi
+  is_posint "$bw" 1 100000 || die "需要一个 1 ~ 100000 的带宽数字"
+  mod_base
+  mod_zram || warn "ZRAM 没配好, 继续做 TCP 调优"
+  step "TCP 调优"
+  apply_tuning "$bw"
+  step "完成"
+  status_lines
+  info "Docker / Komari 按需另装"
+}
+
+# ── 主界面 ─────────────────────────────────────────────────────────────────
+tcp_state(){
+  local iface rate buf target_bw
   iface=$(detect_iface)
-  ram=$(detect_ram_mb)
-  cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
   rate=$(tc_rate_mbit "$(tc class show dev "$iface" 2>/dev/null)") || rate=""
   buf=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
-
   if [ -f "$SYSCTL_FILE" ]; then
     target_bw=$(sed -n 's/^# Target=\([0-9]*\)Mbps.*/\1/p' "$SYSCTL_FILE" 2>/dev/null || echo "")
     if [ -n "$rate" ]; then
-      status_str="${green}已优化 · 限速 ${rate} Mbps${plain} ${dim}(Buffer $(human_bytes "$buf"))${plain}"
+      printf '%s已优化 · 限速 %s Mbps%s %s(Buffer %s)%s' "$green" "$rate" "$plain" "$dim" "$(human_bytes "$buf")" "$plain"
     elif [ -n "$target_bw" ] && [ "$target_bw" -ge "$SHAPE_MAX_BW" ] 2>/dev/null; then
-      status_str="${green}已优化 · 满速释放 (${target_bw} Mbps)${plain} ${dim}(Buffer $(human_bytes "$buf"))${plain}"
+      printf '%s已优化 · 满速 (%s Mbps)%s %s(Buffer %s)%s' "$green" "$target_bw" "$plain" "$dim" "$(human_bytes "$buf")" "$plain"
     else
-      status_str="${yellow}已优化 · 限速未生效${plain} ${dim}(Buffer $(human_bytes "$buf"))${plain}"
+      printf '%s已优化 · 限速未生效%s %s(Buffer %s)%s' "$yellow" "$plain" "$dim" "$(human_bytes "$buf")" "$plain"
     fi
   else
-    status_str="${yellow}出厂默认${plain} ${dim}(Buffer $(human_bytes "$buf"))${plain}"
+    printf '%s未调优%s %s(%s, Buffer %s)%s' "$yellow" "$plain" "$dim" \
+      "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?')" "$(human_bytes "$buf")" "$plain"
   fi
+}
 
+status_lines(){
+  local z d
+  z=$(swapon --show=NAME,SIZE --noheadings 2>/dev/null | awk '/zram/{print $2; exit}')
+  d=$(docker --version 2>/dev/null | sed -n 's/^Docker version \([^,]*\).*/\1/p')
+  printf '  TCP     %s\n' "$(tcp_state)"
+  printf '  ZRAM    %s\n' "${z:-未开启}"
+  printf '  Docker  %s\n' "${d:-未安装}"
+  printf '  系统    %s · %s · 内存 %s\n' "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-?}")" "$(uname -r)" \
+    "$(free -m | awk '/Mem:/{printf "%s MB (可用 %s)", $2, $7}')"
+}
+
+# 菜单项在子 shell 里跑: 出错只结束这一项, 回到菜单
+run_item(){ ( "$@" ) || true; pause_return; }
+
+show_panel(){
   clear 2>/dev/null || true
   echo
   printf "  ${bold}NetFlow${plain}                                           ${dim}v%s${plain}\n" "$VERSION"
   rule
-  printf "  状态    %s\n" "$status_str"
-  printf "  环境    %s MB · %s · %s · %s\n" "$ram" "$cc" "$iface" "$(uname -r)"
+  status_lines
   rule
   echo
-  printf "  ${bold}网络调控${plain}\n"
-  printf "    1. 设定带宽与优化\n"
-  printf "    2. 查看状态与基线对比\n"
-  printf "    3. 还原出厂设置\n"
-  printf "    4. 检查是否生效\n"
+  printf "    1. 新机一条龙      ${dim}基础工具 → ZRAM → TCP${plain}\n"
+  printf "    2. TCP 调优        ${dim}带宽 / 检查 / 还原${plain}\n"
+  printf "    3. ZRAM 内存压缩\n"
+  printf "    4. 基础工具        ${dim}系统升级 + 常用软件${plain}\n"
+  printf "    5. 安装 Docker\n"
+  printf "    6. 系统更新\n"
+  printf "    7. Docker 项目     ${dim}检查 / 更新 / 回滚${plain}\n"
+  printf "    8. 系统清理\n"
   echo
-  printf "    0. 退出                              ${dim}命令行: netflow help${plain}\n"
+  printf "    0. 退出\n"
   echo
   rule
 }
 
-menu_loop(){
-  need_root
-  if ! have_tty; then
-    die "未检测到可交互的终端。非交互环境请运行: netflow help 查看指令"
-  fi
-  take_lock
-  self_install
+sub_header(){ clear 2>/dev/null || true; echo; printf "  ${bold}%s${plain}\n" "$1"; rule; }
+
+menu_tcp(){
+  local c bw
   while true; do
-    show_panel
-    local choice=""
-    choice=$(prompt_input "  请选择 [0-4]: ") || exit 0
-    case "$choice" in
+    sub_header "TCP 调优"
+    printf '  当前    %s\n' "$(tcp_state)"
+    rule; echo
+    printf '    1. 设定带宽并优化\n'
+    printf '    2. 检查是否生效\n'
+    printf '    3. 查看参数与出厂对比\n'
+    printf '    4. 还原出厂设置\n'
+    echo
+    printf '    0. 返回\n'
+    echo
+    c=$(prompt_input "  请选择 [0-4]: ") || return 0
+    case "$c" in
       1)
         echo
-        if [ ! -f "$SNAPSHOT" ]; then
-          info "首次运行：将在 $SNAPSHOT 建立出厂基线备份"
-          printf "    %s后续调整带宽仅覆盖优化参数，出厂备份永久保留，随时可一键还原。%s\n\n" "$dim" "$plain"
-        fi
-        printf "  %s提示：输入 <1000 开启 HTB 精准限速；输入 >=1000 挂载纯 fq 满速释放 (直接回车取消)%s\n" "$dim" "$plain"
-        local bw=""
+        [ -f "$SNAPSHOT" ] || info "首次调优会先在 $SNAPSHOT 备份出厂参数, 随时可以还原"
+        printf "  %s<1000 用 HTB 限速 + fq; >=1000 纯 fq 满速。直连回国 240~300, 纯落地 1000 (直接回车取消)%s\n" "$dim" "$plain"
         while true; do
-          bw=$(prompt_input "  目标带宽 (Mbps): ") || exit 0
+          bw=$(prompt_input "  目标带宽 (Mbps): ") || return 0
           [ -z "$bw" ] && break
-          if is_posint "$bw" 1 100000; then
-            apply_tuning "$bw"
-            pause_return
-            break
-          fi
+          if is_posint "$bw" 1 100000; then run_item apply_tuning "$bw"; break; fi
           warn "请输入 1 ~ 100000 之间的正整数 (如 200、500、1000)"
         done
         ;;
-      2)
-        show_status
-        pause_return
-        ;;
-      3)
-        echo
-        local ans=""
-        ans=$(prompt_input "  确认还原至出厂默认状态？[y/N]: ") || exit 0
-        if [[ "$ans" =~ ^[Yy]$ ]]; then
-          rollback_origin
-          pause_return
-        fi
-        ;;
-      4)
-        run_check || true
-        pause_return
-        ;;
-      0|"")
-        echo
-        drain_tty
-        exit 0
-        ;;
-      *)
-        ;;
+      2) run_item run_check ;;
+      3) run_item show_status ;;
+      4) echo; yes_no "  确认还原到出厂默认状态?" && run_item rollback_origin ;;
+      0|"") return 0 ;;
     esac
   done
 }
 
-# 支持本地二次快速调参: netflow 300 | netflow status | netflow check | netflow rollback | netflow uninstall | netflow help
-if [ $# -gt 0 ]; then
-  case "$1" in
-    -h|--help|help)
-      usage_help
-      exit 0
+update_preview(){ mod_update --dry-run; mod_update --lowdisk --dry-run; }
+
+menu_update(){
+  local c
+  sub_header "系统更新"
+  printf '  根分区可用 %s MB · %s\n' "$(free_mb)" "$([ -f /var/run/reboot-required ] && echo '已有「需要重启」标记' || echo '暂不需要重启')"
+  rule; echo
+  printf "    1. 普通更新        ${dim}apt full-upgrade, 不动 Docker 镜像${plain}\n"
+  printf "    2. 小盘模式        ${dim}后台: 停容器删镜像腾空间 → 升级 → 按原版本拉回${plain}\n"
+  printf "    3. 只看不动        ${dim}估算要升级多少包${plain}\n"
+  echo
+  printf '    0. 返回\n'
+  echo
+  c=$(prompt_input "  请选择 [0-3]: ") || return 0
+  case "$c" in
+    1)
+      ( mod_update ) || true
+      if [ -f /var/run/reboot-required ] && yes_no "  现在重启?"; then systemctl reboot; fi
+      pause_return
       ;;
+    2) echo; yes_no "  容器会停几分钟, 需要时会自动重启。确认开始?" && run_item mod_update --lowdisk ;;
+    3) run_item update_preview ;;
   esac
-  need_root
-  take_lock
-  case "$1" in
-    status|st)        self_install; show_status ;;
-    check|ck)         self_install; run_check; exit $? ;;
-    rollback|reset)   self_install; rollback_origin ;;
-    uninstall|remove) uninstall_self ;;
-    *)
-      if is_posint "$1" 1 100000; then
-        self_install
-        apply_tuning "$1"
-      else
-        warn "未知指令或无效带宽: $1"
-        usage_help
-        exit 1
-      fi
-      ;;
+}
+
+menu_docker(){
+  local c
+  sub_header "Docker 项目"
+  printf "  只处理 docker compose 启动的项目; 更新前会记下旧版本, 可以回滚\n"
+  rule; echo
+  printf '    1. 检查新版本      %s只看不动%s\n' "$dim" "$plain"
+  printf '    2. 全部更新\n'
+  printf '    3. 回滚到上次更新前\n'
+  echo
+  printf '    0. 返回\n'
+  echo
+  c=$(prompt_input "  请选择 [0-3]: ") || return 0
+  case "$c" in
+    1) run_item mod_docker_update --dry-run ;;
+    2) run_item mod_docker_update ;;
+    3) echo; yes_no "  确认回滚到上次更新前的版本?" && run_item mod_docker_rollback ;;
   esac
-else
-  menu_loop
-fi
+}
+
+menu_loop(){
+  have_tty || die "没有可交互的终端。请在 SSH 终端里直接运行: netflow"
+  local choice
+  while true; do
+    show_panel
+    choice=$(prompt_input "  请选择 [0-8]: ") || exit 0
+    case "$choice" in
+      1) run_item mod_new ;;
+      2) menu_tcp ;;
+      3) run_item mod_zram ;;
+      4) run_item mod_base ;;
+      5) run_item mod_docker ;;
+      6) menu_update ;;
+      7) menu_docker ;;
+      8) run_item mod_clean ;;
+      0|"") echo; drain_tty; exit 0 ;;
+    esac
+  done
+}
+
+# ── 入口 ───────────────────────────────────────────────────────────────────
+case "${1:-}" in
+  help|-h|--help) echo "  直接运行 netflow 打开菜单 (v$VERSION)"; exit 0 ;;
+  _lowdisk) need_root; lowdisk_internal "${2:-}"; exit $? ;;   # 由 systemd 调用
+esac
+need_root
+self_install
+migrate_vkit
+case "${1:-}" in
+  "")              menu_loop ;;
+  check)           run_check; exit $? ;;
+  status)          show_status ;;
+  rollback)        rollback_origin ;;
+  new)             mod_new "${2:-}" ;;
+  update)          shift; mod_update "$@" ;;
+  docker-update)   shift; mod_docker_update "$@" ;;
+  docker-rollback) shift; mod_docker_rollback "$@" ;;
+  *)
+    is_posint "$1" 1 100000 || die "不认识的参数: $1 (直接运行 netflow 打开菜单)"
+    apply_tuning "$1"
+    ;;
+esac
