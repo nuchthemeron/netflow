@@ -29,7 +29,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/vkit/main/netfl
 | `netflow` | 唤出交互式管理主面板 |
 | `netflow <Mbps>` | **二次调参**：直接按指定带宽计算内存并下发流控（如 `netflow 300` 或 `netflow 1000`） |
 | `netflow status` | 查看当前内核核心参数、出厂基线同行对比及系统健康度 (Health) |
-| `netflow check` | 逐项检查调优是否生效（内核参数、队列与限速、首包窗口、开机恢复），全部正常返回 0，适合更新或重启后跑一次 |
+| `netflow check` | 逐项检查调优是否生效（内核参数、队列与限速、IPv4/IPv6 首包窗口、开机恢复），全部正常返回 0，适合更新或重启后跑一次 |
 | `netflow rollback` | 一键还原至出厂默认状态，并在还原成功后自动重置基线快照 |
 | `netflow uninstall` | 彻底卸载（先执行出厂还原，再清理全部配置文件与快捷命令） |
 | `netflow help` | 查看命令行帮助指南 |
@@ -52,6 +52,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/vkit/main/netfl
 ### 3. 首包加速窗口 (`initcwnd`) 与自适应兼容
 
 - **带宽分级**：`<= 100 Mbps` 保持系统默认窗口 (`10`)，防止首轮突发打穿小带宽令牌桶；`> 100 Mbps` 自动开启 `initcwnd / initrwnd = 32` 加速长距离连接爬坡，并自动探测 `systemd-networkd`、`networkd-dispatcher` 或 `systemd` 服务实现开机持久化。
+- **IPv4 / IPv6 同一个值**：有哪条默认路由就设哪条，纯 IPv6 机器也覆盖。由商家路由通告 (RA) 自动下发的 IPv6 默认路由不修改，避免影响内核对它的刷新和 IPv6 连通性。
 - **内核安全排雷**：使用原版 BBR + fq，不换内核；写入 `/etc/sysctl.d/99-netflow.conf` 时逐项试探内核支持度，对老旧或受限容器内核不支持的参数自动注释跳过，确保 `systemd-sysctl` 开机零报错。内核 6.6 及以上不再写入已失效的 `tcp_adv_win_scale`。
 
 ## 文件路径清单
@@ -63,5 +64,5 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/vkit/main/netfl
 | `/etc/sysctl.d/99-netflow.conf` | 内核网络与缓冲区调优持久化配置 |
 | `/usr/local/sbin/netflow-qdisc.sh` | TC 网卡队列整形执行脚本（仅 `< 1000 Mbps` 模式生成） |
 | `/etc/systemd/system/netflow-qdisc.service` | 端口限速开机自启服务 |
-| `/usr/local/sbin/netflow-initcwnd.sh` | 首包窗口恢复脚本（`> 100 Mbps` 且未由 networkd 接管时生成） |
-| `/etc/systemd/system/netflow-initcwnd.service` | 首包窗口开机恢复服务（同上） |
+| `/usr/local/sbin/netflow-initcwnd.sh` | 首包窗口恢复脚本（`> 100 Mbps` 时生成） |
+| `/etc/systemd/system/netflow-initcwnd.service` | 首包窗口开机恢复服务（未由 networkd 接管时使用） |
