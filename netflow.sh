@@ -12,7 +12,7 @@
 #   netflow <Mbps>               按带宽做 TCP 调优
 #   netflow check                检查 TCP 调优是否生效 (全部正常返回 0)
 #   netflow status | rollback    TCP 参数与出厂对比 / 还原出厂
-#   netflow new <Mbps>           新机一条龙: 基础工具 → ZRAM → TCP
+#   netflow new <Mbps>           新机初始化: 系统升级 + 常用工具 → Docker → ZRAM → TCP
 #   netflow update [--lowdisk] [--reboot] [--dry-run]
 #   netflow docker-update [--lowdisk] [--dry-run] | docker-rollback [记录文件]
 #
@@ -1225,7 +1225,7 @@ rollback_origin(){
 }
 
 
-# ── 1. 基础工具 ─────────────────────────────────────────────────────────────
+# ── 系统升级 + 常用工具 ─────────────────────────────────────────────────────────────
 mod_base(){
   need_apt; step "基础工具"
   apt-get update -q || die "apt-get update 失败"
@@ -1235,7 +1235,7 @@ mod_base(){
   ok "系统已更新, 常用工具已装好"
 }
 
-# ── 2. ZRAM ────────────────────────────────────────────────────────────────
+# ── ZRAM ────────────────────────────────────────────────────────────────
 mod_zram(){
   need_apt; step "ZRAM 内存压缩"
   is_container && { warn "容器类 VPS ($(virt_type)) 不能用 ZRAM, 跳过"; return 0; }
@@ -1298,7 +1298,7 @@ CONF
 }
 
 
-# ── 4. Docker ──────────────────────────────────────────────────────────────
+# ── Docker 安装 ──────────────────────────────────────────────────────────────
 mod_docker(){
   step "Docker"
   if command -v docker >/dev/null 2>&1; then
@@ -1316,18 +1316,7 @@ mod_docker(){
   fi
 }
 
-# ── 6. 系统清理 ─────────────────────────────────────────────────────────────
-mod_clean(){
-  step "系统清理"
-  local before; before=$(df -m / | awk 'NR==2{print $4}')
-  command -v apt-get >/dev/null 2>&1 && { apt-get -y -q autoremove --purge >/dev/null; apt-get -q clean; }
-  command -v journalctl >/dev/null 2>&1 && journalctl --vacuum-size=100M >/dev/null 2>&1
-  command -v docker >/dev/null 2>&1 && docker image prune -f >/dev/null 2>&1
-  local after; after=$(df -m / | awk 'NR==2{print $4}')
-  ok "清理完成, 释放约 $(( after - before )) MB (旧内核/无用包、apt 缓存、超过 100M 的日志、悬空镜像)"
-}
-
-# ── 7. 系统更新 ────────────────────────────────────────────────────────────
+# ── 系统更新 ────────────────────────────────────────────────────────────
 # 参数都可以用同名环境变量覆盖, 例如: DISK_RATIO=60 PULL_FIRST="node" netflow update --lowdisk
 UPD_LOG=/var/log/netflow-update.log
 UPD_STATE=$STATE_DIR/update-state              # 小盘模式记录: 项目|目录|配置文件|镜像|digest|大小MB
@@ -1408,7 +1397,7 @@ mod_update(){
     info "dry-run: 用现有软件列表估算 (没有 apt update)"
     info "可升级 $(apt-get -s "${APT_O[@]}" full-upgrade 2>/dev/null | grep -c '^Inst') 个包, 根分区可用 ${free} MB"
     grub_check dry
-    info "会执行: apt update → full-upgrade → autoremove --purge → clean; 不动 Docker 镜像"
+    info "会执行: apt update → full-upgrade → autoremove --purge → clean → 日志只留 100M; 不动 Docker 镜像"
     return 0
   fi
   local before; before=$(docker ps --format '{{.Names}}' 2>/dev/null | sort)
@@ -1418,6 +1407,7 @@ mod_update(){
   apt-get "${APT_O[@]}" -y -q full-upgrade || die "full-upgrade 失败, 看上面的报错"
   apt-get "${APT_O[@]}" -y -q autoremove --purge
   apt-get -q clean
+  command -v journalctl >/dev/null 2>&1 && journalctl --vacuum-size=100M >/dev/null 2>&1
   ulog "升级完成, 可用 $(free_mb) MB"
   if [ ! -f /var/run/reboot-required ]; then ok "系统已是最新, 不需要重启"; return 0; fi
   warn "需要重启: $(tr '\n' ' ' </var/run/reboot-required.pkgs 2>/dev/null)"
@@ -1568,7 +1558,7 @@ lowdisk_internal(){   # 由 systemd 调用: netflow _lowdisk phase1|phase2|bring
   esac
 }
 
-# ── 8. Docker 更新 / 回滚 ──────────────────────────────────────────────────
+# ── Docker 项目更新 / 回滚 ──────────────────────────────────────────────────
 # 记录格式: 项目|目录|配置文件|服务|容器名|镜像|digest
 mod_docker_update(){
   local dry=0 low=0 a
@@ -1748,7 +1738,7 @@ mod_docker_rollback(){
 }
 
 
-# ── 新机一条龙 ─────────────────────────────────────────────────────────────
+# ── 新机初始化 ─────────────────────────────────────────────────────────────
 mod_new(){
   local bw="${1:-}"
   if [ -z "$bw" ] && have_tty; then
@@ -1756,12 +1746,13 @@ mod_new(){
   fi
   is_posint "$bw" 1 100000 || die "需要一个 1 ~ 100000 的带宽数字"
   mod_base
+  ( mod_docker ) || warn "Docker 没装好, 继续后面的步骤"
   mod_zram || warn "ZRAM 没配好, 继续做 TCP 调优"
   step "TCP 调优"
   apply_tuning "$bw"
   step "完成"
   status_lines
-  info "Docker / Komari 按需另装"
+  info "Komari 等需要密钥的另装"
 }
 
 # ── 主界面 ─────────────────────────────────────────────────────────────────
@@ -1807,14 +1798,10 @@ show_panel(){
   status_lines
   rule
   echo
-  printf "    1. 新机一条龙      ${dim}基础工具 → ZRAM → TCP${plain}\n"
+  printf "    1. 新机初始化      ${dim}系统升级 · 常用工具 · Docker · ZRAM · TCP${plain}\n"
   printf "    2. TCP 调优        ${dim}带宽 / 检查 / 还原${plain}\n"
-  printf "    3. ZRAM 内存压缩\n"
-  printf "    4. 基础工具        ${dim}系统升级 + 常用软件${plain}\n"
-  printf "    5. 安装 Docker\n"
-  printf "    6. 系统更新\n"
-  printf "    7. Docker 项目     ${dim}检查 / 更新 / 回滚${plain}\n"
-  printf "    8. 系统清理\n"
+  printf "    3. 系统更新        ${dim}普通 / 小盘 / 只看不动${plain}\n"
+  printf "    4. Docker 项目     ${dim}检查 / 更新 / 回滚${plain}\n"
   echo
   printf "    0. 退出\n"
   echo
@@ -1864,7 +1851,7 @@ menu_update(){
   sub_header "系统更新"
   printf '  根分区可用 %s MB · %s\n' "$(free_mb)" "$([ -f /var/run/reboot-required ] && echo '已有「需要重启」标记' || echo '暂不需要重启')"
   rule; echo
-  printf "    1. 普通更新        ${dim}apt full-upgrade, 不动 Docker 镜像${plain}\n"
+  printf "    1. 普通更新        ${dim}升级 + 清理旧包/缓存/日志, 不动 Docker 镜像${plain}\n"
   printf "    2. 小盘模式        ${dim}后台: 停容器删镜像腾空间 → 升级 → 按原版本拉回${plain}\n"
   printf "    3. 只看不动        ${dim}估算要升级多少包${plain}\n"
   echo
@@ -1908,16 +1895,12 @@ menu_loop(){
   local choice
   while true; do
     show_panel
-    choice=$(prompt_input "  请选择 [0-8]: ") || exit 0
+    choice=$(prompt_input "  请选择 [0-4]: ") || exit 0
     case "$choice" in
       1) run_item mod_new ;;
       2) menu_tcp ;;
-      3) run_item mod_zram ;;
-      4) run_item mod_base ;;
-      5) run_item mod_docker ;;
-      6) menu_update ;;
-      7) menu_docker ;;
-      8) run_item mod_clean ;;
+      3) menu_update ;;
+      4) menu_docker ;;
       0|"") echo; drain_tty; exit 0 ;;
     esac
   done
