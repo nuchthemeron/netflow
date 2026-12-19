@@ -24,7 +24,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/netflow/main/ne
 | 4. 基础工具 | apt 升级 + 常用工具 |
 | 5. 安装 Docker | 官方脚本安装 + 容器日志自动轮转（10M × 3） |
 | 6. 系统更新 | 普通更新（含 grub 盘编号自检，需要时问是否重启）/ 小盘模式（后台：停容器 → 删镜像腾空间 → 升级 → 按原版本拉回）/ 只看不动 |
-| 7. Docker 项目 | compose 项目检查新版本 / 全部更新（先记下旧版本）/ 回滚到上次更新前 |
+| 7. Docker 项目 | compose 项目检查新版本 / 全部更新（先记下旧版本）/ 回滚到上次更新前 / 小盘模式更新（后台：逐个项目停 → 删旧镜像 → 拉最新，拉不到就按旧版本拉回；已是最新或仓库连不上的项目不停） |
 | 8. 系统清理 | 旧包、apt 缓存、超过 100M 的日志、悬空镜像 |
 
 给自动化脚本用的非交互入口写在 `netflow.sh` 开头的注释里，平时不用记。
@@ -46,7 +46,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nuchthemeron/netflow/main/ne
 
 ### 3. 首包加速窗口 (`initcwnd`) 与自适应兼容
 
-- **带宽分级**：`<= 100 Mbps` 保持系统默认窗口 (`10`)，防止首轮突发打穿小带宽令牌桶；`> 100 Mbps` 自动开启 `initcwnd / initrwnd = 32` 加速长距离连接爬坡，并自动探测 `systemd-networkd`、`networkd-dispatcher` 或 `systemd` 服务实现开机持久化。
+- **带宽分级**：`<= 100 Mbps` 保持系统默认窗口 (`10`)，防止首轮突发打穿小带宽令牌桶；`> 100 Mbps` 自动开启 `initcwnd / initrwnd = 32` 加速长距离连接爬坡，并自动探测 `systemd-networkd`、`networkd-dispatcher` 或 `systemd` 服务实现开机持久化。开机服务会等默认路由出现（最多 90 秒），避免比 DHCP 早跑完而落空；用 dhcpcd / dhclient 的机器另装一个续租钩子，DHCP 重建默认路由后再设一次。
 - **IPv4 / IPv6 同一个值**：有哪条默认路由就设哪条，纯 IPv6 机器也覆盖。由商家路由通告 (RA) 自动下发的 IPv6 默认路由不修改，避免影响内核对它的刷新和 IPv6 连通性。
 - **内核安全排雷**：使用原版 BBR + fq，不换内核；写入 `/etc/sysctl.d/99-netflow.conf` 时逐项试探内核支持度，对老旧或受限容器内核不支持的参数自动注释跳过，确保 `systemd-sysctl` 开机零报错。内核 6.6 及以上不再写入已失效的 `tcp_adv_win_scale`。
 
