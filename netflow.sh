@@ -1746,7 +1746,7 @@ mod_docker_rollback(){
 SNI_TOOL=/opt/tools/reality-scanner-tool
 SNI_DIR=$STATE_DIR/sni
 # 黑名单: 面板、主机商、大厂基础设施、代理词、DDNS、高危后缀
-SNI_NEG='aapanel|baota|lucky|nezha|naiba|panel|host|hosting|vps|idc|kvm|dedi|apple|microsoft|windows|google|cloudflare|amazon|amazonaws|cloudfront|akamai|fastly|azure|aliyun|ovh|hetzner|digitalocean|linode|vultr|choopa|sftcdn|yandex|yahoo|mozilla|python|debian|yunohost|localhost|test|dev|staging|demo|proxy|tunnel|vpn|v2ray|v2fly|xray|jisu|jichang|dpdns|nip\.io|sslip\.io|duckdns|dyndns|dedyn\.io|\.eu\.org$|\.us\.ci$|\.internal$|\.local$|\.lan$'
+SNI_NEG='aapanel|baota|lucky|nezha|naiba|panel|host|hosting|vps|idc|kvm|dedi|apple|microsoft|windows|google|cloudflare|amazon|amazonaws|cloudfront|akamai|fastly|azure|aliyun|ovh|hetzner|digitalocean|linode|vultr|choopa|sftcdn|yandex|yahoo|mozilla|python|debian|yunohost|localhost|test|dev|staging|demo|proxy|tunnel|vpn|v2ray|v2fly|xray|jisu|jichang|dpdns|nip\.io|sslip\.io|duckdns|dyndns|dedyn\.io|\.eu\.org$|\.us\.ci$|\.nx\.kg$|\.cc\.cd$|kdns\.fr$|vercel|pantheonsite|\.internal$|\.local$|\.lan$'
 SNI_BAD_TLD='xyz|top|city|club|work|icu|site|online|fun|cn|cyou|cc|space|stream|ink|tk|ml|ga|cf|gq|me|fyi|xin|quest|wang|lol|mom|vip|win|moe|sbs|life|autos|party|shop|asia|live|cfd|pw|buzz|store|click|world|fans|best|red|xxx|run|website|pub|ren|ltd'
 
 sni_tool_install(){
@@ -1835,11 +1835,14 @@ mod_sni_scan(){
     { ip=$1; d=tolower($9); cl=$6; pos=9; for (i=1;i<=9;i++) pos+=length($i); iss=substr($0,pos+1); sub(/^"/,"",iss); sub(/",[^,]*$/,"",iss); sub(/,[^,]*$/,"",iss)
       if (cl ~ /certs count: 1\)/) next
       if (d ~ /^\*/ || d ~ /^[0-9.]+$/ || d ~ /^[0-9]+[.-][0-9]+[.-]/ || d ~ /xn--/) next
-      if (iss ~ /^Local/ || d ~ neg || iss ~ neg) next
+      if (iss ~ /^Local/ || d ~ neg || tolower(iss) ~ neg) next
       n=split(d,p,"."); if (n<2 || p[n] ~ tld) next
       core=p[n-1]; if (n>=3 && length(p[n-1])<=3 && length(p[n])==2) core=p[n-2]
       tmp=core; dg=gsub(/[0-9]/,"",tmp); if (dg>=4) next
-      if (core ~ /[bcdfghjklmnpqrstvwxz]{5,}/) next
+      # mawk 不支持 {5,} 这种区间写法, 只能把字符类写 5 遍
+      if (core ~ /[bcdfghjklmnpqrstvwxz][bcdfghjklmnpqrstvwxz][bcdfghjklmnpqrstvwxz][bcdfghjklmnpqrstvwxz][bcdfghjklmnpqrstvwxz]/) next
+      bad=0; for (i=1;i<n;i++) { t=p[i]; if (length(t)>=10 && t ~ /^[0-9a-f]+$/ && gsub(/[0-9]/,"",t)>=3) bad=1 }
+      if (bad) next
       if (!(d in first)) { first[d]=ip; is[d]=iss; ord[++k]=d } cnt[d]++ }
     END { for (i=1;i<=k;i++){ d=ord[i]; printf "%s\t%s\t%d\t%s\n", d, first[d], cnt[d], is[d] } }' >"$out.tsv"
   rm -rf "$raw"
@@ -1889,7 +1892,7 @@ mod_sni_check(){
         if (r<=3) s+=5
         if (code=="200") s+=10; else if (code ~ /^(30[1-8]|40[134])$/) s+=5
         if (iss ~ /DigiCert|GlobalSign|Sectigo|Entrust|GeoTrust|Thawte|Certum|SSL\.com|Comodo/) s+=10
-        if (cv=="X25519MLKEM768") s+=6; else if (cv=="X25519") s+=4
+        cv=toupper(cv); if (cv=="X25519MLKEM768") s+=6; else if (cv=="X25519") s+=4
         if (pk=="ECDSA") s+=3
         if (d ~ /\.(gov|edu|mil|int)(\.[a-z][a-z])?$|\.(ac|go|gob|gouv)\.[a-z][a-z]$|\.org(\.[a-z][a-z])?$/) s+=15
         split(d,p,"."); h=p[1]
