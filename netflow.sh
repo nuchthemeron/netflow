@@ -15,13 +15,15 @@
 #   netflow new <Mbps>           新机初始化: 系统升级 + 常用工具 → Docker → ZRAM → TCP
 #   netflow update [--lowdisk] [--reboot] [--dry-run]
 #   netflow docker-update [--lowdisk] [--dry-run] | docker-rollback [记录文件]
+#   netflow sni-scan <落地机IP> [--16|--asn]      REALITY SNI: 在扫描机上扫同机房网段并清洗
+#   netflow sni-check --nets "<网段>" <域名...>    REALITY SNI: 在落地机上体检并打分
 #
 # 本仓库是公开的: 这里不放任何密钥 (Komari 等需要密钥的步骤手动做)。
 
 set -uo pipefail
 umask 022
 
-VERSION="2.1"
+VERSION="2.2"
 FIXED_RTT=220
 FIXED_ROLE="proxy"
 SHAPE_MAX_BW=1000
@@ -1738,6 +1740,179 @@ mod_docker_rollback(){
 }
 
 
+# ── REALITY SNI: 扫描机粗筛 + 落地机体检 ────────────────────────────────────
+# 流程: 扫描机上 netflow sni-scan <落地机IP> → 落地机上 netflow sni-check --nets "<网段>" <域名...>
+# 扫描放在单独的机器上, 落地机自己不扫, 免得被机房投诉; 体检必须在落地机上做 (REALITY 回落时是落地机去连目标)。
+SNI_TOOL=/opt/tools/reality-scanner-tool
+SNI_DIR=$STATE_DIR/sni
+# 黑名单: 面板、主机商、大厂基础设施、代理词、DDNS、高危后缀
+SNI_NEG='aapanel|baota|lucky|nezha|naiba|panel|host|hosting|vps|idc|kvm|dedi|apple|microsoft|windows|google|cloudflare|amazon|amazonaws|cloudfront|akamai|fastly|azure|aliyun|ovh|hetzner|digitalocean|linode|vultr|choopa|sftcdn|yandex|yahoo|mozilla|python|debian|yunohost|localhost|test|dev|staging|demo|proxy|tunnel|vpn|v2ray|v2fly|xray|jisu|jichang|dpdns|nip\.io|sslip\.io|duckdns|dyndns|dedyn\.io|\.eu\.org$|\.us\.ci$|\.nx\.kg$|\.cc\.cd$|kdns\.fr$|vercel|pantheonsite|\.internal$|\.local$|\.lan$'
+SNI_BAD_TLD='xyz|top|city|club|work|icu|site|online|fun|cn|cyou|cc|space|stream|ink|tk|ml|ga|cf|gq|me|fyi|xin|quest|wang|lol|mom|vip|win|moe|sbs|life|autos|party|shop|asia|live|cfd|pw|buzz|store|click|world|fans|best|red|xxx|run|website|pub|ren|ltd'
+
+sni_tool_install(){
+  [ -x "$SNI_TOOL" ] && return 0
+  local arch
+  case "$(uname -m)" in x86_64|amd64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) die "不支持的架构 $(uname -m)" ;; esac
+  mkdir -p "${SNI_TOOL%/*}"
+  curl -fsSL --max-time 60 "https://github.com/XTLS/RealiTLScanner/releases/latest/download/RealiTLScanner-linux-$arch" -o "$SNI_TOOL.tmp" &&
+    chmod 755 "$SNI_TOOL.tmp" && mv -f "$SNI_TOOL.tmp" "$SNI_TOOL" || { rm -f "$SNI_TOOL.tmp"; die "下载 RealiTLScanner 失败"; }
+}
+
+# 清掉旧笔记往 ~/.bashrc 里注入的 sni16 / sni_asn 函数 (已由 netflow 取代)
+sni_clean_bashrc(){
+  local f=/root/.bashrc
+  [ -f "$f" ] || return 0
+  grep -qE '^# >>> REALITY-SNI >>>$|^(sni16|sni_asn|_run_sni_scan|_run_safe_scan|sni19|sni20)\(\)' "$f" || return 0
+  cp -f "$f" "$f.bak-netflow"
+  sed -i '/^# >>> REALITY-SNI >>>$/,/^# <<< REALITY-SNI <<<$/d' "$f"
+  local fn; for fn in _run_sni_scan _run_safe_scan sni16 sni_asn sni19 sni20; do sed -i "/^${fn}()/,/^}/d" "$f"; done
+  info "已清掉 ~/.bashrc 里旧的 sni16 / sni_asn (备份 $f.bak-netflow)"
+}
+
+# ASN 宣告的 IPv4 前缀, 去掉被更大网段包含的; 本机 /24 放最前, 同首段次之
+sni_asn_nets(){
+  local ip=$1 asn raw home_c home_a
+  home_c=$(echo "$ip" | awk -F. '{print $1"."$2"."$3".0/24"}'); home_a=${ip%%.*}
+  asn=$(curl -s --connect-timeout 5 "https://stat.ripe.net/data/network-info/data.json?resource=$ip" | tr -d ' \n' | grep -oE '"asns":\["[0-9]+"' | grep -oE '[0-9]+')
+  [ -n "$asn" ] || { echo "$home_c"; return 1; }
+  raw=$(curl -s --connect-timeout 8 "https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS$asn" |
+    grep -oE '"prefix": *"([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}"' | cut -d'"' -f4 | sort -u)
+  echo "$raw" | awk -F'[./]' 'NF==5 { printf "%02d %.0f %s\n", $5, ($1*16777216)+($2*65536)+($3*256)+$4, $0 }' | sort -n |
+    awk -v hc="$home_c" -v ha="$home_a" '
+      { ip=$2+0; hit=0
+        for (i=1;i<=n;i++){ f=2^(32-pl[i]); if (int(ip/f)==int(pi[i]/f)) { hit=1; break } }
+        if (!hit) { n++; pl[n]=$1+0; pi[n]=ip; split($3,a,"."); if ($3==hc) h=$3; else if (a[1]==ha) s=s" "$3; else o=o" "$3 } }
+      END { printf "%s%s%s\n", hc, s, o }' | tr ' ' '\n' | awk 'NF && !x[$0]++'
+  echo "AS$asn" >&2
+}
+
+# 判断 IPv4 是否落在任一网段里: sni_in_nets <ip> <网段...>
+sni_in_nets(){
+  local ip=$1; shift
+  awk -v ip="$ip" -v nets="$*" 'BEGIN{
+    split(ip,a,"."); x=a[1]*16777216+a[2]*65536+a[3]*256+a[4]
+    n=split(nets,L," ")
+    for(i=1;i<=n;i++){ split(L[i],c,"/"); split(c[1],b,"."); m=(c[2]==""?32:c[2]); f=2^(32-m)
+      y=b[1]*16777216+b[2]*65536+b[3]*256+b[4]; if (int(x/f)==int(y/f)) exit 0 }
+    exit 1 }'
+}
+
+# 扫描机上跑: netflow sni-scan <落地机IP> [--16|--asn]   或   netflow sni-scan <CIDR...>
+# 结果: $SNI_DIR/scan-<目标>-<时间>.tsv (域名 IP 出现次数 签发者) 和同名 .nets (扫过的网段)
+mod_sni_scan(){
+  local mode=auto a targets=() nets=() tag out raw n
+  for a in "$@"; do case "$a" in --16) mode=16 ;; --asn) mode=asn ;; *) targets+=("$a") ;; esac; done
+  [ "${#targets[@]}" -gt 0 ] || die "用法: netflow sni-scan <落地机IP> [--16|--asn]  或  netflow sni-scan <CIDR...>"
+  step "REALITY SNI 扫描"
+  sni_clean_bashrc
+  sni_tool_install
+  if [ "${#targets[@]}" = 1 ] && [[ "${targets[0]}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    local ip=${targets[0]}
+    if [ "$mode" != 16 ]; then
+      mapfile -t nets < <(sni_asn_nets "$ip" 2>/dev/null)
+      # 大云厂商宣告的前缀太多, 改扫 /16
+      [ "$mode" = auto ] && [ "${#nets[@]}" -gt 64 ] && nets=()
+    fi
+    [ "${#nets[@]}" -gt 0 ] || nets=("$(echo "$ip" | awk -F. '{print $1"."$2".0.0/16"}')")
+    tag=$ip
+  else
+    nets=("${targets[@]}"); tag=${targets[0]%%/*}
+  fi
+  mkdir -p "$SNI_DIR"
+  out="$SNI_DIR/scan-$tag-$(date +%Y%m%d-%H%M%S)"
+  printf '%s\n' "${nets[@]}" >"$out.nets"
+  info "扫描 ${#nets[@]} 个网段: $(head -c 300 "$out.nets" | tr '\n' ' ')"
+  raw=$(mktemp -d)
+  n=0
+  for a in "${nets[@]}"; do
+    n=$((n + 1)); info "($n/${#nets[@]}) $a"
+    (cd "$raw" && "$SNI_TOOL" -addr "$a" -thread 100 -timeout 2 -out "part$n.csv" >/dev/null 2>&1) || true
+  done
+  # CSV: IP,ORIGIN,TLS,ALPN,CURVE,CERT_LENGTH,CERT_SIGNATURE,CERT_PUBLICKEY,CERT_DOMAIN,"CERT_ISSUER",GEO
+  # 扫描器只输出 TLS1.3 + h2 的; 这里再去掉: 单证书无中间链、通配符、IP 证书、xn--、黑名单、高危后缀、随机字符域名, 再按域名去重
+  cat "$raw"/part*.csv 2>/dev/null | awk -F, -v neg="$SNI_NEG" -v tld="^($SNI_BAD_TLD)$" '
+    $1=="IP" || NF<10 { next }
+    { ip=$1; d=tolower($9); cl=$6; pos=9; for (i=1;i<=9;i++) pos+=length($i); iss=substr($0,pos+1); sub(/^"/,"",iss); sub(/",[^,]*$/,"",iss); sub(/,[^,]*$/,"",iss)
+      if (cl ~ /certs count: 1\)/) next
+      if (d ~ /^\*/ || d ~ /^[0-9.]+$/ || d ~ /^[0-9]+[.-][0-9]+[.-]/ || d ~ /xn--/) next
+      if (iss ~ /^Local/ || d ~ neg || tolower(iss) ~ neg) next
+      n=split(d,p,"."); if (n<2 || p[n] ~ tld) next
+      core=p[n-1]; if (n>=3 && length(p[n-1])<=3 && length(p[n])==2) core=p[n-2]
+      tmp=core; dg=gsub(/[0-9]/,"",tmp); if (dg>=4) next
+      # mawk 不支持 {5,} 这种区间写法, 只能把字符类写 5 遍
+      if (core ~ /[bcdfghjklmnpqrstvwxz][bcdfghjklmnpqrstvwxz][bcdfghjklmnpqrstvwxz][bcdfghjklmnpqrstvwxz][bcdfghjklmnpqrstvwxz]/) next
+      bad=0; for (i=1;i<n;i++) { t=p[i]; if (length(t)>=10 && t ~ /^[0-9a-f]+$/ && gsub(/[0-9]/,"",t)>=3) bad=1 }
+      if (bad) next
+      if (!(d in first)) { first[d]=ip; is[d]=iss; ord[++k]=d } cnt[d]++ }
+    END { for (i=1;i<=k;i++){ d=ord[i]; printf "%s\t%s\t%d\t%s\n", d, first[d], cnt[d], is[d] } }' >"$out.tsv"
+  rm -rf "$raw"
+  ok "清洗后剩 $(wc -l <"$out.tsv") 个域名: $out.tsv"
+  echo "NETS: $(tr '\n' ' ' <"$out.nets")"
+  echo "DOMAINS: $(awk -F'\t' '{printf "%s:%s ", $1, $3}' "$out.tsv")"
+  info "到落地机上体检, 复制下面这一行运行:"
+  printf 'netflow sni-check --nets "%s" %s\n' "$(tr '\n' ' ' <"$out.nets" | sed 's/ $//')" "$(awk -F'\t' '{printf "%s:%s ", $1, $3}' "$out.tsv" | sed 's/ $//')"
+}
+
+# 落地机上跑: netflow sni-check --nets "<网段...>" <域名[:IP数]...>
+# 每个域名: 解析 IP 是否在本机房网段 → TLS1.3 + h2 + 证书 + 状态码 → 延迟; 通过的按规则打分排序
+mod_sni_check(){
+  local cknets="" a doms=()
+  while [ $# -gt 0 ]; do case "$1" in --nets) cknets=$2; shift 2 ;; *) doms+=("$1"); shift ;; esac; done
+  [ -n "$cknets" ] && [ "${#doms[@]}" -gt 0 ] || die "用法: netflow sni-check --nets \"<网段...>\" <域名...>"
+  step "REALITY SNI 体检 (本机 $(hostname))"
+  mkdir -p "$SNI_DIR"
+  local res d c rip rtt out conn tls curve pk alpn code issuer cert v score near
+  res="$SNI_DIR/check-$(date +%Y%m%d-%H%M%S).tsv"
+  printf 'verdict\tscore\tdomain\tip\trtt_ms\ttls\tcurve\tkey\talpn\thttp\tissuer\tips\n' >"$res"
+  for a in "${doms[@]}"; do
+    d=${a%%:*}; c=1; [[ "$a" == *:* ]] && c=${a##*:}
+    rip=$(getent ahostsv4 "$d" | awk '{print $1; exit}')
+    if [ -z "$rip" ]; then printf 'DEAD_DNS\t0\t%s\t-\t-\t-\t-\t-\t-\t-\t-\t%s\n' "$d" "$c" >>"$res"; continue; fi
+    rtt=$(ping -c 2 -W 1 "$rip" 2>/dev/null | awk -F'/' '/rtt|round-trip/{printf "%.1f", $5}')
+    [ -n "$rtt" ] || rtt=$(curl -o /dev/null -s -k -w "%{time_connect}" --connect-timeout 2 "https://$rip" | awk '$1>0 {printf "%.1f", $1*1000}')
+    out=$(curl -sSv --http2 -o /dev/null --connect-timeout 3 -m 5 -A "Mozilla/5.0 Chrome/130.0" "https://$d" 2>&1)
+    conn=$(grep -i "SSL connection using" <<<"$out" | head -n1)
+    tls=$(grep -oE "TLSv1\.[23]" <<<"$conn" | head -n1)
+    curve=$(grep -oiE "X25519MLKEM768|X25519|P-256|P-384|prime256v1|secp384r1" <<<"$conn" | head -n1)
+    case "$(grep -oiE "ECDSA|id-ecPublicKey|RSA" <<<"$conn" | head -n1)" in
+      ECDSA|ecdsa|id-ecPublicKey) pk=ECDSA ;; RSA|rsa) pk=RSA ;; *) pk="?" ;;
+    esac
+    alpn=$(grep -iE "ALPN[:,] server accepted" <<<"$out" | awk '{print $NF}' | head -n1)
+    code=$(grep -E "^< HTTP/" <<<"$out" | awk '{print $3}' | head -n1)
+    issuer=$(grep -i "issuer:" <<<"$out" | head -n1 | sed -n 's/.*O *= *\([^;,]*\).*/\1/p' | tr -d '"' | cut -c1-24)
+    if [ -n "$tls" ] && ! grep -qiE "SSL certificate problem|unable to get local|certificate verify failed" <<<"$out"; then cert=ok; else cert=bad; fi
+    near=$(awk -v r="${rtt:-999}" 'BEGIN{print (r>0 && r<=15)?1:((r>0 && r<=25)?2:0)}')
+    if ! sni_in_nets "$rip" $cknets; then v=CDN_FAKE
+    elif [ "$cert" != ok ] || [ "$tls" != TLSv1.3 ] || [ "$alpn" != h2 ] || [[ "${code:-}" =~ ^(5[0-9][0-9])$ ]]; then v=PROTO_FAIL
+    elif [ "$near" = 1 ]; then v=PASS_CITY
+    elif [ "$near" = 2 ]; then v=PASS_NEAR
+    else v=FAR_CITY; fi
+    score=0
+    if [[ "$v" == PASS_* ]]; then
+      score=$(awk -v v="$v" -v d="$d" -v code="${code:-}" -v iss="$issuer" -v cv="$curve" -v pk="$pk" -v c="$c" -v r="$rtt" 'BEGIN{
+        s=(v=="PASS_CITY")?30:15
+        if (r<=3) s+=5
+        if (code=="200") s+=10; else if (code ~ /^(30[1-8]|40[134])$/) s+=5
+        if (iss ~ /DigiCert|GlobalSign|Sectigo|Entrust|GeoTrust|Thawte|Certum|SSL\.com|Comodo/) s+=10
+        cv=toupper(cv); if (cv=="X25519MLKEM768") s+=6; else if (cv=="X25519") s+=4
+        if (pk=="ECDSA") s+=3
+        if (d ~ /\.(gov|edu|mil|int)(\.[a-z][a-z])?$|\.(ac|go|gob|gouv)\.[a-z][a-z]$|\.org(\.[a-z][a-z])?$/) s+=15
+        split(d,p,"."); h=p[1]
+        if (h ~ /^(api|cdn|assets|static|media|video|stream|download|dl|update|data|img|pic|res|s3|oss|storage|mirror|repo|vod|hls)[0-9]*$/) s+=10
+        else if (h ~ /^(www|portal|app|cloud|docs|status)[0-9]*$/) s+=5
+        else if (h ~ /^(login|mail|admin|auth|sso|webmail|smtp|imap)[0-9]*$/) s-=5
+        if (c>1) s+=3
+        print s }')
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$v" "$score" "$d" "$rip" "${rtt:-?}" "${tls:-NO}" "${curve:--}" "$pk" "${alpn:-h1}" "${code:--}" "${issuer:--}" "$c" >>"$res"
+  done
+  # 通过的按分数排在前面, 其余按结论分组放后面
+  { head -1 "$res"; tail -n +2 "$res" | sort -t$'\t' -k1,1 -k2,2nr | awk -F'\t' '$1 ~ /^PASS/' | sort -t$'\t' -k2,2nr
+    tail -n +2 "$res" | awk -F'\t' '$1 !~ /^PASS/' | sort -t$'\t' -k1,1; } >"$res.sorted" && mv -f "$res.sorted" "$res"
+  column -t -s$'\t' "$res" 2>/dev/null || cat "$res"
+  ok "通过 $(awk -F'\t' '$1 ~ /^PASS/' "$res" | wc -l) 个; 结果: $res"
+}
+
 # ── 新机初始化 ─────────────────────────────────────────────────────────────
 mod_new(){
   local bw="${1:-}"
@@ -1924,6 +2099,8 @@ case "${1:-}" in
   update)          shift; mod_update "$@" ;;
   docker-update)   shift; mod_docker_update "$@" ;;
   docker-rollback) shift; mod_docker_rollback "$@" ;;
+  sni-scan)        shift; mod_sni_scan "$@" ;;
+  sni-check)       shift; mod_sni_check "$@" ;;
   *)
     is_posint "$1" 1 100000 || die "不认识的参数: $1 (直接运行 netflow 打开菜单)"
     apply_tuning "$1"
